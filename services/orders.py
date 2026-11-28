@@ -1,7 +1,8 @@
 import uuid
 from dataclasses import dataclass
+from datetime import datetime
 
-from sqlalchemy import Select, select
+from sqlalchemy import Select, select, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth import AuthContext
@@ -12,6 +13,18 @@ from db.models import Order, OrderItem, UserRole
 class OrderDetails:
     order: Order
     items: list[OrderItem]
+
+
+@dataclass(frozen=True)
+class OrderPosition:
+    placed_at: datetime
+    order_id: uuid.UUID
+
+
+@dataclass(frozen=True)
+class OrderPage:
+    orders: list[Order]
+    next_after: OrderPosition | None
 
 
 def visible_orders(auth: AuthContext) -> Select[tuple[Order]]:
@@ -35,3 +48,22 @@ async def get_order(
     )
 
     return OrderDetails(order=order, items=list(items))
+
+
+async def list_recent_orders(
+    session: AsyncSession, auth: AuthContext, *, limit: int, after: OrderPosition | None = None
+) -> OrderPage:
+
+    query = visible_orders(auth).order_by(Order.placed_at.desc(), Order.id.desc())
+    if after is not None:
+        query = query.where(
+            tuple_(Order.placed_at, Order.id) < tuple_(after.placed_at, after.order_id)
+        )
+
+    found = list(await session.scalars(query.limit(limit + 1)))
+    if len(found) <= limit:
+        return OrderPage(orders=found, next_after=None)
+    last = found[limit - 1]
+    return OrderPage(
+        orders=found[:limit], next_after=OrderPosition(placed_at=last.placed_at, order_id=last.id)
+    )

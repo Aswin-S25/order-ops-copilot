@@ -29,6 +29,11 @@ class ForbiddenError(AppError):
     code = "FORBIDDEN"
 
 
+class InvalidRequestError(AppError):
+    status_code = 422
+    code = "VALIDATION_ERROR"
+
+
 class AuthenticationError(AppError):
     status_code = 401
     code = "UNAUTHORIZED"

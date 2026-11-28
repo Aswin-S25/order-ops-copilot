@@ -2,7 +2,7 @@
 
 ## Current status
 
-**Phase 2 — Auth and Isolation: IN PROGRESS (Step 2.5, the security suite; the wrap-up below awaits sign-off)**
+**Phase 3 — Domain Services and Tools: IN PROGRESS (Step 3.1)**
 
 Working agreement: application code is shown in chat and typed in by hand. Only documentation is written directly to the repo.
 
@@ -90,7 +90,7 @@ Working agreement: application code is shown in chat and typed in by hand. Only 
   - ownership checks
   - security tests: buyer A can't read buyer B's order; tenant A can't see tenant B even with a missing application filter; no tenant context means zero rows
 
-### Phase 2 — Auth and Isolation (wrap-up drafted 2026-11-28, awaiting sign-off)
+### Phase 2 — Auth and Isolation ✅ (signed off 2026-11-28, last commit `cac3514`)
 
 - **What we built:**
   - Row-level security on the 14 tenant-owned tables (ENABLE + FORCE, one `tenant_isolation` policy), and `tenant_session()` as the only way to open a tenant-scoped transaction.
@@ -145,7 +145,37 @@ Working agreement: application code is shown in chat and typed in by hand. Only 
 | 2.2 | `app/auth.py`: Argon2id verify (off the event loop) and rehash, HS256 JWT issue and verify, `AuthContext`; JWT settings | ✅ Committed (`0e890a7`) |
 | 2.3 | `POST /auth/login` via tenant slug (OD-1) with a uniform 401 for every failure, rehash on login, `GET /auth/me`, the Bearer `AuthContext` dependency (moved here from 2.4: `/auth/me` needs it), session factory in the lifespan | ✅ Committed (`1eaeb53`) |
 | 2.4 | `require_scope` (403), `ForbiddenError`, the first service (`services/orders.py`: one ownership rule, application tenant filter as well as RLS), `seed_test_database` test helper; the first protected read (`GET /orders/{id}`): 404 for anything the caller may not see. `is_active` on sensitive endpoints is deferred to the first sensitive endpoint (refunds, Phase 3) | ✅ Committed (`b3b3077`) |
-| 2.5 | Security suite: a `security` marker over the existing security tests (`uv run pytest -m security`), plus three new tests: every route needs a token unless it is on the public list; the runtime role cannot bypass RLS; an edited token cannot read another buyer's order end to end. Phase 2 wrap-up | Applied to the repo on request ("make the code change for this time"), uncommitted: 230 tests, 74 in the security suite; 6/6 mutations caught |
+| 2.5 | Security suite: a `security` marker over the existing security tests (`uv run pytest -m security`), plus three new tests: every route needs a token unless it is on the public list; the runtime role cannot bypass RLS; an edited token cannot read another buyer's order end to end. Phase 2 wrap-up | ✅ Committed (`cac3514`), applied on request |
+
+## Phase 3 plan
+
+Each new table arrives in the step that first uses it (as with `relationship()`: nothing before a service needs it).
+
+| Step | Scope | Status |
+|---|---|---|
+| 3.1 | Order and shipment reads: `services/orders.list_recent_orders` (keyset pagination), `services/shipments.get_shipments`; `GET /orders` and `GET /orders/{id}/shipments`; `Money` moves to `app/schemas.py`; `InvalidRequestError` (422) | In progress: verified in scratch (252 tests; 12/12 mutations caught) |
+| 3.2 | Refund eligibility and the refundable remainder: pure rules plus a loader in `services/refunds.py`; `GET /orders/{id}/refund-eligibility`. Exit criterion: unit tests for eligibility and remainder. The rules are proposed below and decided at the start of the step | Pending |
+| 3.3 | Refund execution: `execute_refund` consumes an approved approval exactly once, locks the order (`FOR UPDATE`), re-checks the remainder, writes with `idempotency_key = sha256(run_id ‖ call_id)` and returns the existing refund on conflict; `is_active` re-check. Exit criterion: refund idempotency tests, plus a concurrency test | Pending |
+| 3.4 | Email outbox: migration 0004 (`email_outbox` + RLS), `services/email.py` (idempotent enqueue, recipient allow-list as a domain rule), a dispatcher with a mock mailer (`FOR UPDATE SKIP LOCKED`, attempts and backoff) per tenant; the cross-tenant claim waits for OD-2 (Phase 4). Exit criterion: email idempotency tests | Pending |
+| 3.5 | Mock carrier over httpx: a small carrier app, `services/carrier.py` (timeouts, bounded retries for reads only), refreshing a shipment's events; carrier text stays untrusted data | Pending |
+| 3.6 | Policy corpus and ingestion: migration 0005 (`policy_documents`, `policy_chunks` with generated `tsvector`, HNSW + GIN, RLS), 8–12 synthetic INR policy documents (some versioned or conflicting, OD-7), chunking, embeddings through the first piece of `agent/llm_gateway.py` (the only `openai` importer), `POST /admin/policies` with a new `policies:manage` scope; a deterministic fake embedder for tests | Pending |
+| 3.7 | Hybrid retrieval: pgvector + full-text search fused with reciprocal rank fusion, the current version of each document only, tenant-filtered (explicit filter + RLS + iterative index scans). Exit criterion: retrieval is tenant-filtered; plus a small labelled retrieval check | Pending |
+| 3.8 | `tools/registry.py`: `ToolSpec`, `ToolContext`, the `{ok, result | error}` envelope, the Pydantic → OpenAI strict-schema converter, exposure filtered by scopes. Exit criterion: the converter passes OpenAI strict-mode rules | Pending |
+| 3.9 | The 7 tools as thin adapters over the services: `get_order`, `list_recent_orders`, `get_shipments`, `get_refund_eligibility`, `search_policies`, `create_refund` (approval-gated), `send_email`. A test proves no argument schema carries identity (ADR-0005) | Pending |
+| 3.10 | Security-suite additions and the Phase 3 wrap-up | Pending |
+
+**Proposed refund-eligibility rules (decided at Step 3.2; challenge them then):**
+
+| Order situation (seed order) | Eligible? | Reason the model can use |
+|---|---|---|
+| Delivered ≤ 30 days ago (ORD-1001, ORD-1008) | Yes: damaged, wrong item, other | — |
+| Delivered > 30 days ago (ORD-1006) | No | `OUTSIDE_RETURN_WINDOW` |
+| Shipped and lost (ORD-1007) | Yes: not delivered | — |
+| Shipped, ETA passed by ≥ 3 days (ORD-1003) | Yes: not delivered | — |
+| Shipped and on time (ORD-1002) | No | `IN_TRANSIT` |
+| Placed, not shipped (ORD-1004) | No | `NOT_SHIPPED` (cancel instead) |
+| Cancelled (ORD-1005) | No | `CANCELLED` |
+| Nothing left to refund | No | `FULLY_REFUNDED` |
 
 ## Implemented features
 
@@ -180,6 +210,8 @@ Working agreement: application code is shown in chat and typed in by hand. Only 
 - **2026-11-26: ownership lives in services, as a query filter.** `services/orders.visible_orders(auth)` is the single starting point for every order query: the tenant filter (repeating RLS, so either layer alone isolates tenants) plus, for every role except support, `buyer_id = caller`. Fail-closed for roles added later. The check is part of the query, not a check after fetching, so "not yours" and "does not exist" take the same path and return the same 404. Services return `None` for "not visible"; the API turns it into `NotFoundError` (services know nothing about HTTP). Routes open `tenant_session(sessions, auth.tenant_id)` explicitly rather than through a yield dependency, so the commit visibly happens before the response is built.
 - **2026-11-28: response tests pin the exact set of fields.** Pydantic silently drops keyword arguments a model does not declare, so a missing field in a response model is invisible unless a test asserts the key set. The same assertion catches a column exposed by accident (for example `buyer_note`). Every new response model gets one exact-keys assertion.
 - **2026-11-28: the security suite is a pytest marker, not a separate folder.** `@pytest.mark.security` (or a module `pytestmark`) tags every test whose failure means a leak or a bypass, wherever it lives; `uv run pytest -m security` runs exactly those, and Phase 8's CI gate can require 100% of them. New in 2.5: `tests/unit/test_route_protection.py` calls every route without a token and expects 401, except an explicit `PUBLIC` list that must name only real routes; it walks routes with `fastapi.routing.iter_route_contexts` because FastAPI 0.165 keeps included routers as wrappers in `app.routes` (a positive control fails loudly if that walk changes). `test_the_runtime_role_cannot_bypass_rls` checks that the app's role, directly or through membership, is not a superuser, has no BYPASSRLS and owns no table, with `app_owner` as the control.
+- **2026-11-28: lists use keyset pagination with an opaque cursor (Step 3.1).** `GET /orders` sorts by `(placed_at DESC, id DESC)` and continues after the last row's `(placed_at, id)` with a row comparison, fetching `limit + 1` rows to know whether another page exists. Unlike OFFSET, a page costs the same at any depth and does not skip or repeat rows when new orders arrive. `id` breaks ties, so the sort is total. The cursor is base64url JSON, opaque to clients but neither secret nor signed: it is only a position, and the ownership filter applies to every page, so an edited or borrowed cursor reaches nothing new (tested). A malformed cursor is a 422 `VALIDATION_ERROR` (`InvalidRequestError`), decided before the database is touched.
+- **2026-11-28: `/orders/{id}/shipment` became `/orders/{id}/shipments` (Step 3.1).** The schema allows several shipments per order (split deliveries), so the response is `{order_id, shipments: [...]}`, each with its events newest first. A visible order with no shipment is `200` with an empty list; an order the caller may not see is the usual `404`. Carrier-written event text is returned as data; delimiting it for the model is Phase 7's job.
 - **2026-11-26: correction on `expire_on_commit=False`.** Without it, reading an attribute after the session block has closed raises `DetachedInstanceError` (seen in Step 2.4's mutation run), and reading one after a commit while the session is still open raises `MissingGreenlet` (an implicit async reload). Both are prevented by the setting.
 
 ## Database changes
@@ -208,6 +240,9 @@ Working agreement: application code is shown in chat and typed in by hand. Only 
 | 2026-11-22 | 1.5a (scratch) | Unit suite including structural model tests | 59 passed |
 | 2026-11-22 | 1.5a (scratch) | `create_all` on orderops_test as app_owner, 11 bad inserts, then rollback | All 11 rejected by the named constraint (cross-tenant FK ×2, currency mismatch, amount 0, key format, duplicate idempotency key, enum, uppercase email, lowercase currency, quantity 0, tenant delete). 0 tables remain afterwards |
 | 2026-11-26 | 2.4 (scratch) | `uv run pytest` / `-m "not integration"` · ruff | 225 passed / 181 passed, 44 deselected · clean |
+| 2026-11-28 | 3.1 (scratch) | `uv run pytest` / `-m "not integration"` / `-m security` · ruff | 252 passed / 196 passed, 56 deselected / 86 passed · clean. The 2.5 route-protection test picked up both new routes by itself (+2) |
+| 2026-11-28 | 3.1 (scratch) | Mutations: no id tiebreaker · cursor compares `placed_at` only · `<=` instead of `<` · no look-ahead row · cursor taken from the look-ahead row · list without the ownership filter · shipments skip the visibility check · invisible order → empty list · events oldest first · naive cursor accepted · page size uncapped · `buyer_note` in the summary | 12/12 caught ✅ |
+| 2026-11-28 | 3.1 (scratch) | Dev DB `orderops`, in-process app (password read from `.env`, never printed) | asha lists ORD-1002, 1001, 1008, 1003 · meera pages 5 + 3, then no cursor · ravi's ORD-1007 shipment `lost` with events EXCEPTION, PICKED_UP · asha → ORD-1007 shipments 404 ✅ |
 | 2026-11-28 | 2.5 (applied) | Verified files copied into the repo; the user's partial typing had `from pydantic import json` (an IDE auto-import) where `import json` was meant · ruff · suites | Tagged files gained only the 23 `@pytest.mark.security` lines · clean · 184 passed, 46 deselected / 74 security / 230 passed ✅ |
 | 2026-11-28 | 2.5 (scratch) | `uv run pytest` / `-m "not integration"` / `-m security` · ruff | 230 passed / 184 passed, 46 deselected / 74 passed, 156 deselected · clean |
 | 2026-11-28 | 2.5 (scratch) | Mutations: `/auth/me` without a token · a new route without a token · a hidden (`include_in_schema=False`) route without a token · a stale `PUBLIC` entry · walking `app.routes` directly · signature not verified | 6/6 caught ✅. With the signature unchecked, the edited token read asha's order (200), so the end-to-end test guards a real attack |
@@ -277,7 +312,7 @@ None open. Step 1.5b review findings fixed on 2026-11-22 (by request, "fix it fo
 - [ ] Optional (from the 2.4 review): the comments in `services/orders.py` (above all the fail-closed role rule and the index-only items tenant filter), the docstrings and comments in `app/orders_api.py`, and the `require_scope` docstring.
 - [ ] Optional (from the 2.1 review, committed without them): restore the module docstring, the `set_config` comment, the `expire_on_commit` comment and the `tenant_session` docstring in `db/session.py`; update the `SNAPSHOT_QUERIES` comment in `tests/integration/test_migrations.py` to mention row-level security.
 - [ ] `is_active` is checked only at login; a deactivated user's token works until it expires (≤ 15 min, ADR-0004). Add the check to the first sensitive endpoint (refund request, Phase 3).
-- [ ] `Money` lives in `app/orders_api.py`; move it to a shared schemas module when a second endpoint needs it (Phase 3).
+- [x] `Money` moved to `app/schemas.py` in Step 3.1 (the order list became its second user).
 - [ ] Optional: `tests/integration/test_rls.py` and `test_auth_api.py` could use `seed_test_database()` instead of their own seeding fixtures.
 - [ ] `/docs`, `/redoc` and `/openapi.json` are public in every environment (listed in `PUBLIC` on purpose). Decide whether to switch them off outside dev (production hardening, Phase 9).
 - [ ] Dropping only a route's scope (keeping the token check) is not observable yet: every role holds `orders:read`. The first endpoint some role may not call (refund approval, Phase 3 or 7) makes it testable.
@@ -287,4 +322,4 @@ None open. Step 1.5b review findings fixed on 2026-11-22 (by request, "fix it fo
 
 ## Next implementation step
 
-Step 2.5 is in the working tree (applied on request, uncommitted). The user commits it, then signs off Phase 2 (Phase 3 does not start without it).
+Step 3.1: the user adds `InvalidRequestError`, `app/schemas.py`, `list_recent_orders`, `services/shipments.py`, the two new routes and their tests. Then a review.
