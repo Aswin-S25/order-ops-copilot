@@ -2,6 +2,7 @@
 
 import asyncio
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -31,6 +32,7 @@ from db.models import (
 )
 from db.seed import seed, seed_id
 from db.session import create_session_factory, tenant_session
+from services.email import MailerError, OutgoingEmail
 from services.keys import args_hash, idempotency_key
 from services.refunds import CREATE_REFUND, RefundRequest
 
@@ -137,6 +139,29 @@ class RefundCall:
     expires_at: datetime
 
 
+def run_rows(tenant_slug: str, principal: str, *, finished: bool) -> tuple[uuid.UUID, Rows]:
+    """A conversation and one agent run in it, acting for `principal`."""
+    principal_id = seed_id(tenant_slug, "user", principal)
+    conversation_id, run_id = uuid.uuid4(), uuid.uuid4()
+    rows: Rows = [
+        (Conversation, {"id": conversation_id, "user_id": principal_id}),
+        (
+            AgentRun,
+            {
+                "id": run_id,
+                "conversation_id": conversation_id,
+                "principal_user_id": principal_id,
+                "status": RunStatus.COMPLETED if finished else RunStatus.RUNNING,
+                "stop_reason": StopReason.FINAL_ANSWER if finished else None,
+                "config_version": "test",
+                "model": "test-model",
+                "deadline_at": datetime.now(UTC) + timedelta(minutes=5),
+            },
+        ),
+    ]
+    return run_id, rows
+
+
 def refund_call_rows(
     tenant_slug: str,
     request: RefundRequest,
@@ -153,7 +178,8 @@ def refund_call_rows(
     """
     tenant_id = seed_id(tenant_slug)
     requested_by = seed_id(tenant_slug, "user", requester)
-    conversation_id, run_id, step_id, approval_id = (uuid.uuid4() for _ in range(4))
+    run_id, rows = run_rows(tenant_slug, requester, finished=finished)
+    step_id, approval_id = uuid.uuid4(), uuid.uuid4()
     now = datetime.now(UTC)
     call = RefundCall(
         tenant_id=tenant_id,
@@ -166,21 +192,7 @@ def refund_call_rows(
     args = request.model_dump(mode="json")
     hashed = args_hash(CREATE_REFUND, args, run_id, call.call_id)
     decided = approval_status in DECIDED
-    rows: Rows = [
-        (Conversation, {"id": conversation_id, "user_id": requested_by}),
-        (
-            AgentRun,
-            {
-                "id": run_id,
-                "conversation_id": conversation_id,
-                "principal_user_id": requested_by,
-                "status": RunStatus.COMPLETED if finished else RunStatus.RUNNING,
-                "stop_reason": StopReason.FINAL_ANSWER if finished else None,
-                "config_version": "test",
-                "model": "test-model",
-                "deadline_at": now + timedelta(minutes=5),
-            },
-        ),
+    rows += [
         (
             AgentStep,
             {
@@ -283,3 +295,42 @@ def add_refund(
         "created_by_run_id": call.run_id,
     }
     insert_rows(call.tenant_id, [*rows, (Refund, refund)])
+
+
+def add_run(tenant_slug: str, principal: str) -> uuid.UUID:
+    """A running agent run acting for `principal`: what a tool call belongs to."""
+    run_id, rows = run_rows(tenant_slug, principal, finished=False)
+    insert_rows(seed_id(tenant_slug), rows)
+    return run_id
+
+
+class MockMailer:
+    """Stands in for an email provider and, like a real one, sends each key at most once.
+
+    `failures` makes the next sends fail; `hold` keeps every send waiting until it is set;
+    `after_send` runs once the email has gone out (e.g. to crash before the commit).
+    """
+
+    def __init__(
+        self,
+        *,
+        failures: int = 0,
+        hold: asyncio.Event | None = None,
+        after_send: Callable[[], None] | None = None,
+    ) -> None:
+        self.failures = failures
+        self.hold = hold
+        self.after_send = after_send
+        self.attempts: list[str] = []  # idempotency keys, one per call to send
+        self.delivered: dict[str, OutgoingEmail] = {}  # what recipients actually received
+
+    async def send(self, email: OutgoingEmail) -> None:
+        self.attempts.append(email.idempotency_key)
+        if self.hold is not None:
+            await self.hold.wait()
+        if self.failures > 0:
+            self.failures -= 1
+            raise MailerError("UNAVAILABLE")
+        self.delivered.setdefault(email.idempotency_key, email)
+        if self.after_send is not None:
+            self.after_send()
