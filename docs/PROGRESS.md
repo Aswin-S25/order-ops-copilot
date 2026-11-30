@@ -2,7 +2,7 @@
 
 ## Current status
 
-**Phase 3 — Domain Services and Tools: IN PROGRESS (Step 3.1)**
+**Phase 3 — Domain Services and Tools: IN PROGRESS (Step 3.2)**
 
 Working agreement: application code is shown in chat and typed in by hand. Only documentation is written directly to the repo.
 
@@ -153,8 +153,8 @@ Each new table arrives in the step that first uses it (as with `relationship()`:
 
 | Step | Scope | Status |
 |---|---|---|
-| 3.1 | Order and shipment reads: `services/orders.list_recent_orders` (keyset pagination), `services/shipments.get_shipments`; `GET /orders` and `GET /orders/{id}/shipments`; `Money` moves to `app/schemas.py`; `InvalidRequestError` (422) | In progress: verified in scratch (252 tests; 12/12 mutations caught) |
-| 3.2 | Refund eligibility and the refundable remainder: pure rules plus a loader in `services/refunds.py`; `GET /orders/{id}/refund-eligibility`. Exit criterion: unit tests for eligibility and remainder. The rules are proposed below and decided at the start of the step | Pending |
+| 3.1 | Order and shipment reads: `services/orders.list_recent_orders` (keyset pagination), `services/shipments.get_shipments`; `GET /orders` and `GET /orders/{id}/shipments`; `Money` moves to `app/schemas.py`; `InvalidRequestError` (422) | ✅ Committed (`17f77a7`) |
+| 3.2 | Refund eligibility and the refundable remainder: pure rules plus a loader in `services/refunds.py`; `GET /orders/{id}/refund-eligibility`. Exit criterion: unit tests for eligibility and remainder. Rules agreed 2026-11-28 | Done: written to the repo from the verified scratch copy at the user's request (287 tests; 16/16 mutations caught); awaiting commit |
 | 3.3 | Refund execution: `execute_refund` consumes an approved approval exactly once, locks the order (`FOR UPDATE`), re-checks the remainder, writes with `idempotency_key = sha256(run_id ‖ call_id)` and returns the existing refund on conflict; `is_active` re-check. Exit criterion: refund idempotency tests, plus a concurrency test | Pending |
 | 3.4 | Email outbox: migration 0004 (`email_outbox` + RLS), `services/email.py` (idempotent enqueue, recipient allow-list as a domain rule), a dispatcher with a mock mailer (`FOR UPDATE SKIP LOCKED`, attempts and backoff) per tenant; the cross-tenant claim waits for OD-2 (Phase 4). Exit criterion: email idempotency tests | Pending |
 | 3.5 | Mock carrier over httpx: a small carrier app, `services/carrier.py` (timeouts, bounded retries for reads only), refreshing a shipment's events; carrier text stays untrusted data | Pending |
@@ -164,7 +164,7 @@ Each new table arrives in the step that first uses it (as with `relationship()`:
 | 3.9 | The 7 tools as thin adapters over the services: `get_order`, `list_recent_orders`, `get_shipments`, `get_refund_eligibility`, `search_policies`, `create_refund` (approval-gated), `send_email`. A test proves no argument schema carries identity (ADR-0005) | Pending |
 | 3.10 | Security-suite additions and the Phase 3 wrap-up | Pending |
 
-**Proposed refund-eligibility rules (decided at Step 3.2; challenge them then):**
+**Refund-eligibility rules (agreed by the user 2026-11-28, as proposed; implemented in Step 3.2):**
 
 | Order situation (seed order) | Eligible? | Reason the model can use |
 |---|---|---|
@@ -176,6 +176,7 @@ Each new table arrives in the step that first uses it (as with `relationship()`:
 | Placed, not shipped (ORD-1004) | No | `NOT_SHIPPED` (cancel instead) |
 | Cancelled (ORD-1005) | No | `CANCELLED` |
 | Nothing left to refund | No | `FULLY_REFUNDED` |
+| Delivered, but no delivery date recorded (not in the seed) | No, fail closed | `DELIVERY_DATE_UNKNOWN` (added in 3.2: the schema does not force `delivered_at`) |
 
 ## Implemented features
 
@@ -212,6 +213,7 @@ Each new table arrives in the step that first uses it (as with `relationship()`:
 - **2026-11-28: the security suite is a pytest marker, not a separate folder.** `@pytest.mark.security` (or a module `pytestmark`) tags every test whose failure means a leak or a bypass, wherever it lives; `uv run pytest -m security` runs exactly those, and Phase 8's CI gate can require 100% of them. New in 2.5: `tests/unit/test_route_protection.py` calls every route without a token and expects 401, except an explicit `PUBLIC` list that must name only real routes; it walks routes with `fastapi.routing.iter_route_contexts` because FastAPI 0.165 keeps included routers as wrappers in `app.routes` (a positive control fails loudly if that walk changes). `test_the_runtime_role_cannot_bypass_rls` checks that the app's role, directly or through membership, is not a superuser, has no BYPASSRLS and owns no table, with `app_owner` as the control.
 - **2026-11-28: lists use keyset pagination with an opaque cursor (Step 3.1).** `GET /orders` sorts by `(placed_at DESC, id DESC)` and continues after the last row's `(placed_at, id)` with a row comparison, fetching `limit + 1` rows to know whether another page exists. Unlike OFFSET, a page costs the same at any depth and does not skip or repeat rows when new orders arrive. `id` breaks ties, so the sort is total. The cursor is base64url JSON, opaque to clients but neither secret nor signed: it is only a position, and the ownership filter applies to every page, so an edited or borrowed cursor reaches nothing new (tested). A malformed cursor is a 422 `VALIDATION_ERROR` (`InvalidRequestError`), decided before the database is touched.
 - **2026-11-28: `/orders/{id}/shipment` became `/orders/{id}/shipments` (Step 3.1).** The schema allows several shipments per order (split deliveries), so the response is `{order_id, shipments: [...]}`, each with its events newest first. A visible order with no shipment is `200` with an empty list; an order the caller may not see is the usual `404`. Carrier-written event text is returned as data; delimiting it for the model is Phase 7's job.
+- **2026-11-28: refund eligibility is a pure function over loaded rows (Step 3.2).** `services/refunds.assess_eligibility(order, shipments, refunds, now=...)` decides; `get_refund_eligibility` only loads (through `visible_orders`) and calls it. Every rule is unit-tested without a database, `now` is passed in (no clock inside the rules), and Step 3.3 re-runs the same function inside its locked transaction. The order's state is judged first and the remainder second, so a cancelled order says `CANCELLED`, not `FULLY_REFUNDED`. One `reason` (not a list): the rules never produce two. An order status without a rule hits `assert_never` and fails closed (500). The agreed values (30 days, 3 days) are pinned by their own test, because the boundary tests are written in terms of the constants.
 - **2026-11-26: correction on `expire_on_commit=False`.** Without it, reading an attribute after the session block has closed raises `DetachedInstanceError` (seen in Step 2.4's mutation run), and reading one after a commit while the session is still open raises `MissingGreenlet` (an implicit async reload). Both are prevented by the setting.
 
 ## Database changes
@@ -240,6 +242,11 @@ Each new table arrives in the step that first uses it (as with `relationship()`:
 | 2026-11-22 | 1.5a (scratch) | Unit suite including structural model tests | 59 passed |
 | 2026-11-22 | 1.5a (scratch) | `create_all` on orderops_test as app_owner, 11 bad inserts, then rollback | All 11 rejected by the named constraint (cross-tenant FK ×2, currency mismatch, amount 0, key format, duplicate idempotency key, enum, uppercase email, lowercase currency, quantity 0, tenant delete). 0 tables remain afterwards |
 | 2026-11-26 | 2.4 (scratch) | `uv run pytest` / `-m "not integration"` · ruff | 225 passed / 181 passed, 44 deselected · clean |
+| 2026-11-30 | 3.2 (repo) | Scratch files copied into the repo (the user asked for it this once); `uv run pytest` / `-m "not integration"` / `-m security` · ruff | 287 passed / 219 passed, 68 deselected / 90 passed · clean. Before copying, a diff showed the repo differed from scratch only by the 3.2 changes |
+| 2026-11-28 | 3.2 (scratch) | `uv run pytest` / `-m "not integration"` / `-m security` · ruff | 287 passed / 219 passed, 68 deselected / 90 passed · clean |
+| 2026-11-28 | 3.2 (scratch) | Mutations: window excludes its last moment · overdue only after 3 days · window 31 days · failed refunds counted · processing not counted · remainder may go negative · remainder judged before state · all shipments must be late · a delivered parcel can be overdue · missing delivery date allowed · refunds of every order · shipments of every order · loader skips ownership · `eligible` always true · route requires `refunds:approve` · lost not special | 16/16 caught ✅. The "window 31 days" mutant survived until the policy-values test was added |
+| 2026-11-28 | 3.2 (scratch) | Dev DB `orderops` (seeded 2026-11-25, so dates are three days older), all 8 Alpha orders as meera | 1001, 1003, 1007, 1008 eligible; 1002 `IN_TRANSIT` (ETA passed 1 day ago, under the 3-day grace); 1004 `NOT_SHIPPED`; 1005 `CANCELLED`; 1006 `OUTSIDE_RETURN_WINDOW`; remainders equal totals · ravi → ORD-1001 404 ✅ |
+| 2026-11-28 | 3.1 review | User's committed tree (`17f77a7`) vs. scratch · ruff · suites · 12 mutations re-run | Logic identical; comments and docstrings left out, and `OrderPosition`/`OrderPage` sit above `visible_orders` (no effect) · clean · 196 passed, 56 deselected / 86 security / 252 passed · 12/12 caught ✅ |
 | 2026-11-28 | 3.1 (scratch) | `uv run pytest` / `-m "not integration"` / `-m security` · ruff | 252 passed / 196 passed, 56 deselected / 86 passed · clean. The 2.5 route-protection test picked up both new routes by itself (+2) |
 | 2026-11-28 | 3.1 (scratch) | Mutations: no id tiebreaker · cursor compares `placed_at` only · `<=` instead of `<` · no look-ahead row · cursor taken from the look-ahead row · list without the ownership filter · shipments skip the visibility check · invisible order → empty list · events oldest first · naive cursor accepted · page size uncapped · `buyer_note` in the summary | 12/12 caught ✅ |
 | 2026-11-28 | 3.1 (scratch) | Dev DB `orderops`, in-process app (password read from `.env`, never printed) | asha lists ORD-1002, 1001, 1008, 1003 · meera pages 5 + 3, then no cursor · ravi's ORD-1007 shipment `lost` with events EXCEPTION, PICKED_UP · asha → ORD-1007 shipments 404 ✅ |
@@ -309,6 +316,7 @@ None open. Step 1.5b review findings fixed on 2026-11-22 (by request, "fix it fo
 
 - [ ] Optional (from the 1.6 review, still open): restore the `MigrationSettings` docstring, rename `_required_asyncpg_driver` to `_require_asyncpg_driver`, replace the 0002 `Create Date` placeholder with `2026-11-22`, and restore the two `.env.example` comments for `SEED_USER_PASSWORD`.
 - [ ] Optional: use `SHA256_HEX` in the Refund idempotency CHECK (the regex is currently duplicated), and restore the 1.5b "why" comments, especially the `clock_timestamp()` one on `Message.created_at`.
+- [ ] Optional (from the 3.1 review): the comments in `services/orders.py` (the `id` tiebreaker and the look-ahead row) and `services/shipments.py` (one events query; events newest first), and the docstrings on `InvalidRequestError` and `Money`.
 - [ ] Optional (from the 2.4 review): the comments in `services/orders.py` (above all the fail-closed role rule and the index-only items tenant filter), the docstrings and comments in `app/orders_api.py`, and the `require_scope` docstring.
 - [ ] Optional (from the 2.1 review, committed without them): restore the module docstring, the `set_config` comment, the `expire_on_commit` comment and the `tenant_session` docstring in `db/session.py`; update the `SNAPSHOT_QUERIES` comment in `tests/integration/test_migrations.py` to mention row-level security.
 - [ ] `is_active` is checked only at login; a deactivated user's token works until it expires (≤ 15 min, ADR-0004). Add the check to the first sensitive endpoint (refund request, Phase 3).
@@ -316,10 +324,12 @@ None open. Step 1.5b review findings fixed on 2026-11-22 (by request, "fix it fo
 - [ ] Optional: `tests/integration/test_rls.py` and `test_auth_api.py` could use `seed_test_database()` instead of their own seeding fixtures.
 - [ ] `/docs`, `/redoc` and `/openapi.json` are public in every environment (listed in `PUBLIC` on purpose). Decide whether to switch them off outside dev (production hardening, Phase 9).
 - [ ] Dropping only a route's scope (keeping the token check) is not observable yet: every role holds `orders:read`. The first endpoint some role may not call (refund approval, Phase 3 or 7) makes it testable.
+- [ ] A `returned` shipment has no rule of its own: it counts as not delivered only once overdue, otherwise `IN_TRANSIT`. Decide when the carrier integration (3.5) produces returns.
+- [ ] Optional: a CHECK `(status = 'delivered') = (delivered_at IS NOT NULL)` on `orders` would make `DELIVERY_DATE_UNKNOWN` impossible instead of merely handled.
 - [ ] Login has no rate limit yet: Argon2's cost is the only brake on password guessing. Add per-account and per-IP limits with the shared Redis token buckets (worker phase).
 - [ ] Optional (from the 2.2 review): the security comments in `app/auth.py` (pinned algorithm, dummy hash, worker thread, scope cap, fail-closed `except`), the `jwt_secret` comment in `app/config.py`, and the `openssl rand -hex 32` hint above `JWT_SECRET` in `.env.example`.
 - [ ] Optional: restore the four "why" comments in errors.py and middleware.py (validation input omission, no Exception handler, untrusted request id, not BaseHTTPMiddleware). Recommended in the review but not restored.
 
 ## Next implementation step
 
-Step 3.1: the user adds `InvalidRequestError`, `app/schemas.py`, `list_recent_orders`, `services/shipments.py`, the two new routes and their tests. Then a review.
+Step 3.2: the user adds `services/refunds.py`, the eligibility endpoint, the `add_refund` test helper, and the unit and integration tests. Then a review.

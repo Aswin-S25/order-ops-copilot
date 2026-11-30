@@ -1,10 +1,10 @@
-"""The /orders endpoints (api.md): order reads and shipments."""
+"""The /orders endpoints (api.md): order reads, shipments and refund eligibility."""
 
 import base64
 import binascii
 import json
 import uuid
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Query
@@ -14,16 +14,18 @@ from app.auth import AuthContext, Scope
 from app.dependencies import DbSessionsDep, require_scope
 from app.errors import InvalidRequestError, NotFoundError
 from app.schemas import Money
-from db.models import Order, OrderStatus, ShipmentStatus
+from db.models import Order, OrderStatus, RefundReason, ShipmentStatus
 from db.session import tenant_session
-from services import orders, shipments
+from services import orders, refunds, shipments
 from services.orders import OrderDetails, OrderPosition
+from services.refunds import Ineligibility
 from services.shipments import ShipmentDetails
 
 router = APIRouter(prefix="/orders", tags=["orders"])
 
 OrderReader = Annotated[AuthContext, Depends(require_scope(Scope.ORDERS_READ))]
 ShipmentReader = Annotated[AuthContext, Depends(require_scope(Scope.SHIPMENTS_READ))]
+EligibilityReader = Annotated[AuthContext, Depends(require_scope(Scope.REFUNDS_ELIGIBILITY))]
 
 
 class OrderItemResponse(BaseModel):
@@ -127,6 +129,14 @@ class OrderShipmentsResponse(BaseModel):
     shipments: list[ShipmentResponse]
 
 
+class RefundEligibilityResponse(BaseModel):
+    order_id: uuid.UUID
+    eligible: bool
+    reason: Ineligibility | None
+    refund_reasons: list[RefundReason]
+    refundable_remainder: Money
+
+
 def encode_cursor(position: OrderPosition) -> str:
     raw = json.dumps([position.placed_at.isoformat(), str(position.order_id)])
     return base64.urlsafe_b64encode(raw.encode()).decode()
@@ -187,4 +197,23 @@ async def get_shipments(
         raise NotFoundError("Order not found.")
     return OrderShipmentsResponse(
         order_id=order_id, shipments=[ShipmentResponse.from_details(d) for d in found]
+    )
+
+
+@router.get("/{order_id}/refund-eligibility")
+async def get_refund_eligibility(
+    order_id: uuid.UUID, auth: EligibilityReader, sessions: DbSessionsDep
+) -> RefundEligibilityResponse:
+    async with tenant_session(sessions, auth.tenant_id) as session:
+        found = await refunds.get_refund_eligibility(session, auth, order_id, now=datetime.now(UTC))
+    if found is None:
+        raise NotFoundError("Order not found.")
+    return RefundEligibilityResponse(
+        order_id=order_id,
+        eligible=found.eligible,
+        reason=found.reason,
+        refund_reasons=list(found.refund_reasons),
+        refundable_remainder=Money(
+            amount_minor=found.refundable_remainder, currency=found.currency
+        ),
     )
