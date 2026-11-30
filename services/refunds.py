@@ -11,6 +11,7 @@ from datetime import datetime, timedelta
 from enum import StrEnum
 from typing import assert_never
 
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -30,6 +31,7 @@ RETURN_WINDOW = timedelta(days=30)  # from delivery
 OVERDUE_AFTER = timedelta(days=3)  # past the ETA, an undelivered shipment counts as not delivered
 # Money already promised or paid. A failed refund paid nothing, so it does not count.
 COUNTED = frozenset({RefundStatus.PROCESSING, RefundStatus.SUCCEEDED})
+CREATE_REFUND = "create_refund"
 
 
 class Ineligibility(StrEnum):
@@ -121,3 +123,46 @@ async def get_refund_eligibility(
         select(Refund).where(Refund.tenant_id == auth.tenant_id, Refund.order_id == order.id)
     )
     return assess_eligibility(order, list(shipments), list(refunds), now=now)
+
+
+class RefundRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    order_id: uuid.UUID
+    amount_minor: int = Field(gt=0, strict=True)
+    currency: str = Field(pattern=r"^[A-Z]{3}$")
+    reason: RefundReason
+
+
+class Refusal(StrEnum):
+    APPROVAL_NOT_FOUND = "APPROVAL_NOT_FOUND"
+    APPROVAL_MISMATCH = "APPROVAL_MISMATCH"
+    APPROVAL_NOT_APPROVED = "APPROVAL_NOT_APPROVED"
+    APPROVAL_EXPIRED = "APPROVAL_EXPIRED"
+    USER_INACTIVE = "USER_INACTIVE"
+    ORDER_NOT_FOUND = "ORDER_NOT_FOUND"
+    NOT_ELIGIBLE = "NOT_ELIGIBLE"
+    CURRENCY_MISMATCH = "CURRENCY_MISMATCH"
+    REASON_NOT_ALLOWED = "REASON_NOT_ALLOWED"
+    EXCEEDS_REMAINDER = "EXCEEDS_REMAINDER"
+
+
+class RefundRefused(Exception):
+    """The refund may not be made. Raised before anything is written."""
+
+    def __init__(self, refusal: Refusal, detail: str | None = None) -> None:
+        super().__init__(refusal if detail is None else f"{refusal}: {detail}")
+        self.refusal = refusal
+        self.detail = detail
+
+
+def check_request(eligibility: Eligibility, request: RefundRequest) -> None:
+    """Raise unless the order, as it is now, allows exactly this refund."""
+    if eligibility.reason is not None:
+        raise RefundRefused(Refusal.NOT_ELIGIBLE, eligibility.reason)
+    if request.currency != eligibility.currency:
+        raise RefundRefused(Refusal.CURRENCY_MISMATCH)
+    if request.reason not in eligibility.refund_reasons:
+        raise RefundRefused(Refusal.REASON_NOT_ALLOWED)
+    if request.amount_minor > eligibility.refundable_remainder:
+        raise RefundRefused(Refusal.EXCEEDS_REMAINDER)

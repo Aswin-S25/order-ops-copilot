@@ -7,6 +7,7 @@ Refund creation needs human approval. An approval must authorise exactly one act
 
 ## Decision
 - `args_hash = sha256(tool_name ‖ canonical_json(validated_args) ‖ run_id ‖ call_id)`.
+  - *Implemented (2026-11-30, `services/keys.py`):* `‖` is one canonical JSON array, `sha256(canonical_json([tool_name, args, str(run_id), call_id]))`, so no two different inputs can be glued into the same string.
 - An approval stores the tool name, args, hash, run, step, call_id, requester, approver, decision, expiry (24h by default) and a consumed timestamp.
 - Maker-checker: `decided_by <> requested_by`, enforced in the application **and** by a DB CHECK constraint.
 - Decisions take `SELECT … FOR UPDATE` and are written to an append-only `approval_audit`.
