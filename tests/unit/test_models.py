@@ -30,6 +30,7 @@ EXPECTED_TABLES = {
     "approval_audit",
     "audit_log",
     "memories",
+    "email_outbox",
 }
 
 

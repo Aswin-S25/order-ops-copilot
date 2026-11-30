@@ -109,6 +109,17 @@ def test_models_and_migrations_agree(at_head: None) -> None:
     assert run_as_owner(diff) == []
 
 
+def test_the_dispatch_index_holds_only_pending_emails(at_head: None) -> None:
+    # The drift check above does not compare index predicates, so it cannot see this one.
+    row = run_as_runtime_role(
+        "SELECT indexdef FROM pg_indexes"
+        " WHERE indexname = 'ix_email_outbox_tenant_id_next_attempt_at'"
+    )
+    assert row.indexdef.endswith(
+        "(tenant_id, next_attempt_at) WHERE ((status)::text = 'pending'::text)"
+    )
+
+
 @pytest.mark.security
 @pytest.mark.parametrize(
     "statement",
@@ -118,6 +129,7 @@ def test_models_and_migrations_agree(at_head: None) -> None:
         "UPDATE audit_log SET details = NULL",
         "DELETE FROM audit_log",
         "UPDATE alembic_version SET version_num = '0001'",
+        "DELETE FROM email_outbox",
     ],
 )
 def test_runtime_role_cannot_rewrite_history(at_head: None, statement: str) -> None:

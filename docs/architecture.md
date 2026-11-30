@@ -299,7 +299,7 @@ WORKER (resume)
 | Redis is flushed | The reconciler re-enqueues from Postgres. SSE clients reconnect and fall back to run status. |
 | OpenAI returns 429 or 5xx, or times out | Bounded retries with jitter that respect `retry-after`. When retries run out, the run fails with stop reason `error`. |
 | The model loops on the same tool | Duplicate-call detection, iteration and budget caps, then a forced final answer |
-| An email goes to an arbitrary address | Egress allow-list: buyers can only email the order's buyer, and support can email allow-listed domains |
+| An email goes to an arbitrary address | Recipient allow-list (Step 3.4): only active users of the sender's tenant; buyers only themselves. Enforced in `services/email.py` and by a composite FK on `email_outbox.recipient_id` |
 | The client retries `POST /messages` | `Idempotency-Key` header, so the same run is returned |
 
 ---

@@ -24,6 +24,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     func,
+    text,
     true,
 )
 from sqlalchemy.orm import Mapped, mapped_column
@@ -133,6 +134,16 @@ class ApprovalAction(StrEnum):
 class MemoryKind(StrEnum):
     PREFERENCE = "preference"
     FACT = "fact"
+
+
+class EmailStatus(StrEnum):
+    PENDING = "pending"
+    SENT = "sent"
+    FAILED = "failed"
+
+
+class EmailTemplate(StrEnum):
+    MESSAGE = "message"
 
 
 # --------------------------------------------------------------------------- identity
@@ -592,4 +603,43 @@ class Memory(Base):
         ),
         # Bounded size limits how much a poisoned memory can carry into future prompts.
         CheckConstraint("char_length(content) BETWEEN 1 AND 1000", name="content_length"),
+    )
+
+
+class EmailOutbox(Base):
+    __tablename__ = "email_outbox"
+
+    id: Mapped[uuid.UUID] = uuid_pk()
+    tenant_id: Mapped[uuid.UUID] = tenant_fk()
+    idempotency_key: Mapped[str] = mapped_column(String(64))  # sha256(run_id || call_id)
+    run_id: Mapped[uuid.UUID]
+    # Only users of the same tenant can receive email: the composite FK is the allow-list.
+    recipient_id: Mapped[uuid.UUID]
+    to_address: Mapped[str] = mapped_column(String(320))  # the recipient's address when queued
+    template: Mapped[EmailTemplate] = mapped_column(str_enum(EmailTemplate, "email_template"))
+    payload: Mapped[dict[str, Any]]
+    status: Mapped[EmailStatus] = mapped_column(
+        str_enum(EmailStatus, "email_status"), server_default=EmailStatus.PENDING.value
+    )
+    attempts: Mapped[int] = mapped_column(server_default="0")
+    next_attempt_at: Mapped[datetime]
+    last_error: Mapped[str | None] = mapped_column(String(64))  # an error code, never provider text
+    sent_at: Mapped[datetime | None]
+    created_at: Mapped[datetime] = created_at()
+
+    __table_args__ = (
+        ForeignKeyConstraint(["tenant_id", "run_id"], ["agent_runs.tenant_id", "agent_runs.id"]),
+        ForeignKeyConstraint(["tenant_id", "recipient_id"], ["users.tenant_id", "users.id"]),
+        UniqueConstraint("tenant_id", "idempotency_key"),
+        # The dispatcher's query. Partial: sent and failed rows are never searched, so they
+        # never make the index bigger.
+        Index(
+            None,
+            "tenant_id",
+            "next_attempt_at",
+            postgresql_where=text("status = 'pending'"),
+        ),
+        CheckConstraint("attempts >= 0", name="attempts_non_negative"),
+        CheckConstraint("(status = 'sent') = (sent_at IS NOT NULL)", name="sent_at_iff_sent"),
+        CheckConstraint(f"idempotency_key ~ '{SHA256_HEX}'", name="idempotency_key_format"),
     )

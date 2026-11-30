@@ -70,7 +70,7 @@ tenants 1──* audit_log                 (append-only, general)
 | `memories` | id, tenant_id, user_id, kind, content, embedding vector(1536), source_run_id, superseded_by, created_at | HNSW (`vector_cosine_ops`) on `embedding`; `INDEX(tenant_id, user_id)`; `CHECK(char_length(content) BETWEEN 1 AND 1000)` (limits how much a poisoned memory can carry) |
 | `policy_documents` | id, tenant_id, slug, title, version, effective_from, content_sha256, created_at | `UNIQUE(tenant_id, slug, version)` |
 | `policy_chunks` | id, tenant_id, document_id, ordinal, content, embedding vector(1536), tsv (generated `tsvector`) | HNSW on `embedding`; GIN on `tsv`; `UNIQUE(document_id, ordinal)` |
-| `email_outbox` | id, tenant_id, idempotency_key, to_address, template, payload (JSONB), status, attempts, next_attempt_at, sent_at, run_id, created_at | `UNIQUE(tenant_id, idempotency_key)`; `INDEX(status, next_attempt_at)` |
+| `email_outbox` | id, tenant_id, idempotency_key, run_id, **recipient_id**, to_address, template, payload (JSONB), status (pending, sent, failed), attempts, next_attempt_at, last_error, sent_at, created_at | Migration 0004 (Step 3.4). `UNIQUE(tenant_id, idempotency_key)`; `FK(tenant_id, recipient_id) → users` (only users of the same tenant can receive email); `FK(tenant_id, run_id) → agent_runs`; partial `INDEX(tenant_id, next_attempt_at) WHERE status = 'pending'`; `CHECK(attempts >= 0)`; `sent_at` set exactly when sent; RLS; no DELETE for `app_user`. The cross-tenant `(status, next_attempt_at)` index arrives with OD-2's dispatcher claim (Phase 4). |
 
 ## Checkpoint vs. messages vs. steps
 
