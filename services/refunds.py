@@ -1,7 +1,7 @@
-"""Refund eligibility and the refundable remainder (ADR-0012, architecture.md §10).
+"""Refund eligibility, the refundable remainder (ADR-0012) and refund execution (ADR-0007/8).
 
 The rules are pure functions over already-loaded rows, so every rule is unit-tested
-without a database, and Step 3.3 can re-run them inside its locked transaction.
+without a database, and execution re-runs them inside its locked transaction.
 """
 
 import uuid
@@ -17,6 +17,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth import AuthContext
 from db.models import (
+    Approval,
+    ApprovalAction,
+    ApprovalAudit,
+    ApprovalStatus,
     Order,
     OrderStatus,
     Refund,
@@ -24,7 +28,9 @@ from db.models import (
     RefundStatus,
     Shipment,
     ShipmentStatus,
+    User,
 )
+from services.keys import args_hash, idempotency_key
 from services.orders import visible_orders
 
 RETURN_WINDOW = timedelta(days=30)  # from delivery
@@ -109,6 +115,16 @@ def assess_eligibility(
     return Eligibility(None, rule, remainder, order.currency)
 
 
+async def assess_order(session: AsyncSession, order: Order, *, now: datetime) -> Eligibility:
+    shipments = await session.scalars(
+        select(Shipment).where(Shipment.tenant_id == order.tenant_id, Shipment.order_id == order.id)
+    )
+    refunds = await session.scalars(
+        select(Refund).where(Refund.tenant_id == order.tenant_id, Refund.order_id == order.id)
+    )
+    return assess_eligibility(order, list(shipments), list(refunds), now=now)
+
+
 async def get_refund_eligibility(
     session: AsyncSession, auth: AuthContext, order_id: uuid.UUID, *, now: datetime
 ) -> Eligibility | None:
@@ -116,13 +132,7 @@ async def get_refund_eligibility(
     order = await session.scalar(visible_orders(auth).where(Order.id == order_id))
     if order is None:
         return None
-    shipments = await session.scalars(
-        select(Shipment).where(Shipment.tenant_id == auth.tenant_id, Shipment.order_id == order.id)
-    )
-    refunds = await session.scalars(
-        select(Refund).where(Refund.tenant_id == auth.tenant_id, Refund.order_id == order.id)
-    )
-    return assess_eligibility(order, list(shipments), list(refunds), now=now)
+    return await assess_order(session, order, now=now)
 
 
 class RefundRequest(BaseModel):
@@ -166,3 +176,119 @@ def check_request(eligibility: Eligibility, request: RefundRequest) -> None:
         raise RefundRefused(Refusal.REASON_NOT_ALLOWED)
     if request.amount_minor > eligibility.refundable_remainder:
         raise RefundRefused(Refusal.EXCEEDS_REMAINDER)
+
+
+@dataclass(frozen=True)
+class ExecutedRefund:
+    refund_id: uuid.UUID
+    order_id: uuid.UUID
+    amount_minor: int
+    currency: str
+    status: RefundStatus
+    replayed: bool  # True: this call had already been executed, and nothing new was written
+
+    @classmethod
+    def of(cls, refund: Refund, *, replayed: bool) -> "ExecutedRefund":
+        return cls(
+            refund.id,
+            refund.order_id,
+            refund.amount_minor,
+            refund.currency,
+            refund.status,
+            replayed,
+        )
+
+
+async def execute_refund(
+    session: AsyncSession,
+    tenant_id: uuid.UUID,
+    run_id: uuid.UUID,
+    call_id: str,
+    request: RefundRequest,
+    *,
+    now: datetime,
+) -> ExecutedRefund:
+    """Carry out one approved create_refund call, at most once (architecture.md §7).
+
+    Runs in the caller's transaction, so the worker commits the step result with it
+    (ADR-0008). Raises RefundRefused when the call may not be carried out.
+    """
+    # Locked first: a second execution of the same call waits here, then finds the refund.
+    approval = await session.scalar(
+        select(Approval)
+        .where(
+            Approval.tenant_id == tenant_id, Approval.run_id == run_id, Approval.call_id == call_id
+        )
+        .with_for_update()
+    )
+    if approval is None:
+        raise RefundRefused(Refusal.APPROVAL_NOT_FOUND)
+    # Exactly these arguments, for this tool, in this run and call: anything else was not approved.
+    expected = args_hash(CREATE_REFUND, request.model_dump(mode="json"), run_id, call_id)
+    if approval.args_hash != expected:
+        raise RefundRefused(Refusal.APPROVAL_MISMATCH)
+
+    key = idempotency_key(run_id, call_id)
+    existing = await session.scalar(
+        select(Refund).where(Refund.tenant_id == tenant_id, Refund.idempotency_key == key)
+    )
+    if existing is not None:
+        # Already done: report the same refund again, even if the approval has expired since.
+        return ExecutedRefund.of(existing, replayed=True)
+
+    if approval.status != ApprovalStatus.APPROVED:
+        raise RefundRefused(Refusal.APPROVAL_NOT_APPROVED, approval.status)
+    if now >= approval.expires_at:
+        raise RefundRefused(Refusal.APPROVAL_EXPIRED)
+
+    requester = await session.scalar(
+        select(User).where(User.tenant_id == tenant_id, User.id == approval.requested_by)
+    )
+    approver_active = await session.scalar(
+        select(User.is_active).where(User.tenant_id == tenant_id, User.id == approval.decided_by)
+    )
+    # Deactivating either person voids the approval, though their tokens still work (ADR-0004).
+    if requester is None or not requester.is_active or not approver_active:
+        raise RefundRefused(Refusal.USER_INACTIVE)
+
+    # The requester's own view of the order: a buyer is only refunded on their own orders.
+    requester_view = AuthContext.for_user(requester.id, tenant_id, requester.role)
+    # Locked until commit: a concurrent refund on this order waits, then counts this one.
+    order = await session.scalar(
+        visible_orders(requester_view).where(Order.id == request.order_id).with_for_update()
+    )
+    if order is None:
+        raise RefundRefused(Refusal.ORDER_NOT_FOUND)
+    # Re-checked now, under the lock: the order may have changed since it was approved.
+    check_request(await assess_order(session, order, now=now), request)
+
+    refund = Refund(
+        id=uuid.uuid4(),
+        tenant_id=tenant_id,
+        order_id=order.id,
+        amount_minor=request.amount_minor,
+        currency=request.currency,
+        reason=request.reason,
+        status=RefundStatus.PROCESSING,  # promised, not yet paid out
+        idempotency_key=key,
+        requested_by=approval.requested_by,
+        approval_id=approval.id,
+        created_by_run_id=run_id,
+    )
+    # Single use: this approval can never authorise anything again.
+    approval.status = ApprovalStatus.CONSUMED
+    approval.consumed_at = now
+    session.add_all(
+        [
+            refund,
+            ApprovalAudit(
+                tenant_id=tenant_id,
+                approval_id=approval.id,
+                actor_id=None,  # the system, on the approver's decision
+                action=ApprovalAction.CONSUMED,
+                details={"refund_id": str(refund.id)},
+            ),
+        ]
+    )
+    await session.flush()
+    return ExecutedRefund.of(refund, replayed=False)

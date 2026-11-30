@@ -2,7 +2,7 @@
 
 ## Current status
 
-**Phase 3 — Domain Services and Tools: IN PROGRESS (Step 3.3a)**
+**Phase 3 — Domain Services and Tools: IN PROGRESS (Step 3.3b)**
 
 Working agreement: application code is shown in chat and typed in by hand. Only documentation is written directly to the repo.
 
@@ -155,9 +155,9 @@ Each new table arrives in the step that first uses it (as with `relationship()`:
 |---|---|---|
 | 3.1 | Order and shipment reads: `services/orders.list_recent_orders` (keyset pagination), `services/shipments.get_shipments`; `GET /orders` and `GET /orders/{id}/shipments`; `Money` moves to `app/schemas.py`; `InvalidRequestError` (422) | ✅ Committed (`17f77a7`) |
 | 3.2 | Refund eligibility and the refundable remainder: pure rules plus a loader in `services/refunds.py`; `GET /orders/{id}/refund-eligibility`. Exit criterion: unit tests for eligibility and remainder. Rules agreed 2026-11-28 | ✅ Committed (`6980412`); written to the repo from the verified scratch copy at the user's request (287 tests; 16/16 mutations caught) |
-| 3.3 | Refund execution: `execute_refund` consumes an approved approval exactly once, locks the order (`FOR UPDATE`), re-checks the remainder, writes with `idempotency_key = sha256(run_id ‖ call_id)` and returns the existing refund on conflict; `is_active` re-check. Exit criterion: refund idempotency tests, plus a concurrency test. Split in two for typing (verified together in scratch: 328 tests; 26/26 mutations caught) | |
-| 3.3a | `services/keys.py` (`canonical_json`, `args_hash`, `idempotency_key`); in `services/refunds.py`: `RefundRequest` (the `create_refund` arguments), `Refusal`, `RefundRefused`, `check_request`; unit tests | Reviewed 2026-11-30: typed code identical to scratch (docstrings and comments left out); 310 tests; 10/10 mutations caught on the typed code. Awaiting commit |
-| 3.3b | `execute_refund` (approval lock → hash → replay → status, expiry, `is_active` → order lock → `check_request` → refund + consumed approval + audit row), `assess_order` shared with the eligibility read; the `refund_call_rows`/`add_refund_call` test helpers (`add_refund` rebuilt on them); integration tests including two concurrency tests | Pending (verified in scratch) |
+| 3.3 | ✅ Exit criterion met (idempotency and concurrency tests). Refund execution: `execute_refund` consumes an approved approval exactly once, locks the order (`FOR UPDATE`), re-checks the remainder, writes with `idempotency_key = sha256(run_id ‖ call_id)` and returns the existing refund on conflict; `is_active` re-check. Exit criterion: refund idempotency tests, plus a concurrency test. Split in two for typing (verified together in scratch: 328 tests; 26/26 mutations caught) | |
+| 3.3a | `services/keys.py` (`canonical_json`, `args_hash`, `idempotency_key`); in `services/refunds.py`: `RefundRequest` (the `create_refund` arguments), `Refusal`, `RefundRefused`, `check_request`; unit tests | Reviewed 2026-11-30: typed code identical to scratch (docstrings and comments left out); 310 tests; 10/10 mutations caught on the typed code. ✅ Committed (`16ae500`) |
+| 3.3b | `execute_refund` (approval lock → hash → replay → status, expiry, `is_active` → order lock → `check_request` → refund + consumed approval + audit row), `assess_order` shared with the eligibility read; the `refund_call_rows`/`add_refund_call` test helpers (`add_refund` rebuilt on them); integration tests including two concurrency tests | Done: written to the repo from the verified scratch copy at the user's request (328 tests; 18/18 mutations caught); awaiting commit |
 | 3.4 | Email outbox: migration 0004 (`email_outbox` + RLS), `services/email.py` (idempotent enqueue, recipient allow-list as a domain rule), a dispatcher with a mock mailer (`FOR UPDATE SKIP LOCKED`, attempts and backoff) per tenant; the cross-tenant claim waits for OD-2 (Phase 4). Exit criterion: email idempotency tests | Pending |
 | 3.5 | Mock carrier over httpx: a small carrier app, `services/carrier.py` (timeouts, bounded retries for reads only), refreshing a shipment's events; carrier text stays untrusted data | Pending |
 | 3.6 | Policy corpus and ingestion: migration 0005 (`policy_documents`, `policy_chunks` with generated `tsvector`, HNSW + GIN, RLS), 8–12 synthetic INR policy documents (some versioned or conflicting, OD-7), chunking, embeddings through the first piece of `agent/llm_gateway.py` (the only `openai` importer), `POST /admin/policies` with a new `policies:manage` scope; a deterministic fake embedder for tests | Pending |
@@ -248,6 +248,8 @@ Each new table arrives in the step that first uses it (as with `relationship()`:
 | 2026-11-22 | 1.5a (scratch) | Unit suite including structural model tests | 59 passed |
 | 2026-11-22 | 1.5a (scratch) | `create_all` on orderops_test as app_owner, 11 bad inserts, then rollback | All 11 rejected by the named constraint (cross-tenant FK ×2, currency mismatch, amount 0, key format, duplicate idempotency key, enum, uppercase email, lowercase currency, quantity 0, tenant delete). 0 tables remain afterwards |
 | 2026-11-26 | 2.4 (scratch) | `uv run pytest` / `-m "not integration"` · ruff | 225 passed / 181 passed, 44 deselected · clean |
+| 2026-11-30 | 3.3b (repo) | Scratch files copied into the repo (the user asked for it this once) after a diff showed only the three 3.3b files differ; ruff · execution / eligibility / unit / security / full · the two concurrency tests 5× more | clean · 18 / 12 / 242 passed, 86 deselected / 103 / 328 passed · 10/10 stable |
+| 2026-11-30 | 3.3b (scratch, on `16ae500`) | `uv run pytest` / `-m "not integration"` / `-m security` · ruff · the 17 execution mutations from the full run plus one new one: the shared `assess_order` loader reads every order's refunds | 328 passed / 242 passed, 86 deselected / 103 passed · clean · 18/18 caught ✅ |
 | 2026-11-30 | 3.3a review | Typed files vs. scratch · ruff · suites · 10 mutations on a copy of the typed tree | Logic identical; the test file is identical; `services/keys.py` lacks its module and `canonical_json` docstrings, `RefundRequest` its docstring, and `CREATE_REFUND`/`amount_minor` their comments · clean · 23 / 242 passed, 68 deselected / 90 security / 310 passed · 10/10 caught ✅ (the nine from the scratch run plus `amount_minor` allowed to be 0) |
 | 2026-11-30 | 3.3 (scratch) | `uv run pytest` / `-m "not integration"` / `-m security` · ruff, with 3.3a and 3.3b together | 328 passed / 242 passed, 86 deselected / 103 passed · clean |
 | 2026-11-30 | 3.3a (scratch, alone) | The same, with only 3.3a on top of `6980412` | 310 passed / 242 passed, 68 deselected / 90 passed · clean |
@@ -345,4 +347,4 @@ None open. Step 1.5b review findings fixed on 2026-11-22 (by request, "fix it fo
 
 ## Next implementation step
 
-Commit 3.3a, then Step 3.3b: `execute_refund`, `assess_order`, the `refund_call_rows`/`add_refund_call` test helpers (with `add_refund` rebuilt on them), and `tests/integration/test_refund_execution.py` including the two concurrency tests.
+Commit Step 3.3b (written to the repo this once): `execute_refund`, `assess_order`, the `refund_call_rows`/`add_refund_call` test helpers (with `add_refund` rebuilt on them), and `tests/integration/test_refund_execution.py` including the two concurrency tests. Then Step 3.4: the email outbox (migration 0004).

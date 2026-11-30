@@ -1,8 +1,8 @@
 """Shared test helpers (plain functions, importable as tests.support)."""
 
 import asyncio
-import hashlib
 import uuid
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -31,6 +31,8 @@ from db.models import (
 )
 from db.seed import seed, seed_id
 from db.session import create_session_factory, tenant_session
+from services.keys import args_hash, idempotency_key
+from services.refunds import CREATE_REFUND, RefundRequest
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 TEST_DATABASE = "orderops_test"
@@ -119,36 +121,61 @@ def seed_test_database(password: str) -> None:
     asyncio.run(run())
 
 
-def add_refund(
-    tenant_slug: str, order_number: str, amount_minor: int, status: RefundStatus
-) -> None:
-    """Insert a refund on a seeded order of asha's, as app_user.
+Rows = list[tuple[type[Any], dict[str, Any]]]
+DECIDED = {ApprovalStatus.APPROVED, ApprovalStatus.REJECTED, ApprovalStatus.CONSUMED}
 
-    The schema refuses a refund without its history, so this also writes the conversation,
-    the finished run, its tool step and the approval it consumed (asked by asha, decided by
-    meera: maker-checker holds).
+
+@dataclass(frozen=True)
+class RefundCall:
+    """A create_refund call with its approval: what the worker resumes (architecture.md §7)."""
+
+    tenant_id: uuid.UUID
+    run_id: uuid.UUID
+    call_id: str
+    approval_id: uuid.UUID
+    request: RefundRequest
+    expires_at: datetime
+
+
+def refund_call_rows(
+    tenant_slug: str,
+    request: RefundRequest,
+    *,
+    requester: str,
+    approver: str,
+    approval_status: ApprovalStatus,
+    finished: bool,
+) -> tuple[RefundCall, Rows]:
+    """The conversation, run, tool step and approval behind one create_refund call.
+
+    The schema refuses a refund without this history. Maker-checker holds as long as the
+    requester and approver differ.
     """
     tenant_id = seed_id(tenant_slug)
-    asha, meera = seed_id(tenant_slug, "user", "asha"), seed_id(tenant_slug, "user", "meera")
-    order_id = seed_id(tenant_slug, "order", order_number)
+    requested_by = seed_id(tenant_slug, "user", requester)
     conversation_id, run_id, step_id, approval_id = (uuid.uuid4() for _ in range(4))
-    call_id = f"call_{uuid.uuid4().hex}"
-    args = {"order_id": str(order_id), "amount_minor": amount_minor}
     now = datetime.now(UTC)
-
-    def sha256(text: str) -> str:
-        return hashlib.sha256(text.encode()).hexdigest()
-
-    rows = [
-        (Conversation, {"id": conversation_id, "user_id": asha}),
+    call = RefundCall(
+        tenant_id=tenant_id,
+        run_id=run_id,
+        call_id=f"call_{uuid.uuid4().hex}",
+        approval_id=approval_id,
+        request=request,
+        expires_at=now + timedelta(days=1),
+    )
+    args = request.model_dump(mode="json")
+    hashed = args_hash(CREATE_REFUND, args, run_id, call.call_id)
+    decided = approval_status in DECIDED
+    rows: Rows = [
+        (Conversation, {"id": conversation_id, "user_id": requested_by}),
         (
             AgentRun,
             {
                 "id": run_id,
                 "conversation_id": conversation_id,
-                "principal_user_id": asha,
-                "status": RunStatus.COMPLETED,
-                "stop_reason": StopReason.FINAL_ANSWER,
+                "principal_user_id": requested_by,
+                "status": RunStatus.COMPLETED if finished else RunStatus.RUNNING,
+                "stop_reason": StopReason.FINAL_ANSWER if finished else None,
                 "config_version": "test",
                 "model": "test-model",
                 "deadline_at": now + timedelta(minutes=5),
@@ -161,10 +188,11 @@ def add_refund(
                 "run_id": run_id,
                 "seq": 1,
                 "kind": StepKind.TOOL_CALL,
-                "status": StepStatus.SUCCEEDED,
-                "call_id": call_id,
-                "tool_name": "create_refund",
+                "status": StepStatus.SUCCEEDED if finished else StepStatus.AWAITING_APPROVAL,
+                "call_id": call.call_id,
+                "tool_name": CREATE_REFUND,
                 "args": args,
+                "args_hash": hashed,
             },
         ),
         (
@@ -173,33 +201,24 @@ def add_refund(
                 "id": approval_id,
                 "run_id": run_id,
                 "step_id": step_id,
-                "call_id": call_id,
-                "tool_name": "create_refund",
+                "call_id": call.call_id,
+                "tool_name": CREATE_REFUND,
                 "args": args,
-                "args_hash": sha256(call_id),  # well-formed is enough: nothing checks it here
-                "status": ApprovalStatus.CONSUMED,
-                "requested_by": asha,
-                "decided_by": meera,
-                "decided_at": now,
-                "consumed_at": now,
-                "expires_at": now + timedelta(days=1),
-            },
-        ),
-        (
-            Refund,
-            {
-                "order_id": order_id,
-                "amount_minor": amount_minor,
-                "currency": "INR",
-                "reason": RefundReason.DAMAGED,
-                "status": status,
-                "idempotency_key": sha256(f"{run_id}{call_id}"),
-                "requested_by": asha,
-                "approval_id": approval_id,
-                "created_by_run_id": run_id,
+                "args_hash": hashed,
+                "status": approval_status,
+                "requested_by": requested_by,
+                "decided_by": seed_id(tenant_slug, "user", approver) if decided else None,
+                "decided_at": now if decided else None,
+                "consumed_at": now if approval_status == ApprovalStatus.CONSUMED else None,
+                "expires_at": call.expires_at,
             },
         ),
     ]
+    return call, rows
+
+
+def insert_rows(tenant_id: uuid.UUID, rows: Rows) -> None:
+    """Insert rows in order as app_user, in one transaction scoped to `tenant_id`."""
 
     async def run() -> None:
         engine = create_engine(integration_settings())
@@ -211,3 +230,56 @@ def add_refund(
             await engine.dispose()
 
     asyncio.run(run())
+
+
+def add_refund_call(
+    tenant_slug: str,
+    request: RefundRequest,
+    *,
+    requester: str = "asha",
+    approver: str = "meera",
+    approval_status: ApprovalStatus = ApprovalStatus.APPROVED,
+) -> RefundCall:
+    """A create_refund call paused on its approval, ready for execute_refund."""
+    call, rows = refund_call_rows(
+        tenant_slug,
+        request,
+        requester=requester,
+        approver=approver,
+        approval_status=approval_status,
+        finished=False,
+    )
+    insert_rows(call.tenant_id, rows)
+    return call
+
+
+def add_refund(
+    tenant_slug: str, order_number: str, amount_minor: int, status: RefundStatus
+) -> None:
+    """A finished refund on a seeded order of asha's, with the consumed approval behind it."""
+    request = RefundRequest(
+        order_id=seed_id(tenant_slug, "order", order_number),
+        amount_minor=amount_minor,
+        currency="INR",
+        reason=RefundReason.DAMAGED,
+    )
+    call, rows = refund_call_rows(
+        tenant_slug,
+        request,
+        requester="asha",
+        approver="meera",
+        approval_status=ApprovalStatus.CONSUMED,
+        finished=True,
+    )
+    refund = {
+        "order_id": request.order_id,
+        "amount_minor": amount_minor,
+        "currency": request.currency,
+        "reason": request.reason,
+        "status": status,
+        "idempotency_key": idempotency_key(call.run_id, call.call_id),
+        "requested_by": seed_id(tenant_slug, "user", "asha"),
+        "approval_id": call.approval_id,
+        "created_by_run_id": call.run_id,
+    }
+    insert_rows(call.tenant_id, [*rows, (Refund, refund)])
