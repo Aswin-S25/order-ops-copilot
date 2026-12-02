@@ -31,6 +31,8 @@ EXPECTED_TABLES = {
     "audit_log",
     "memories",
     "email_outbox",
+    "policy_documents",
+    "policy_chunks",
 }
 
 

@@ -34,7 +34,7 @@
 | POST | `/approvals/{id}/reject` | support (≠ requester) | 7 | `{reason}` |
 | GET | `/memories` | owner | 6 | Users can see what the agent remembers |
 | DELETE | `/memories/{id}` | owner | 6 | |
-| POST | `/admin/policies` | support (`policies:manage`) | 3 | Ingest or re-embed policy documents |
+| POST | `/admin/policies` | support (`policies:manage`) | 3 | Body `{slug, title, effective_from, content}` (slug `^[a-z0-9][a-z0-9-]{2,62}$`, an aware datetime, content up to 50,000 characters; unknown fields are 422). `201 {document_id, slug, version, chunks, created: true}` for a new version; `200` with `created: false, chunks: 0` when the latest version already has the same content, title and effective date (no embedding call). `503 UPSTREAM_UNAVAILABLE` when embeddings fail; nothing is written. Versions are never edited: a change is the next version |
 | GET | `/` | public | 4+ | The static demo page (no build step) |
 
 ## SSE events

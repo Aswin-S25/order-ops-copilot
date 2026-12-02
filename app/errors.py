@@ -34,6 +34,13 @@ class InvalidRequestError(AppError):
     code = "VALIDATION_ERROR"
 
 
+class UpstreamUnavailableError(AppError):
+    """A service we depend on gave no usable answer. Its own error text is never passed on."""
+
+    status_code = 503
+    code = "UPSTREAM_UNAVAILABLE"
+
+
 class AuthenticationError(AppError):
     status_code = 401
     code = "UNAUTHORIZED"

@@ -27,6 +27,7 @@ class Scope(StrEnum):
     REFUNDS_REQUEST = "refunds:request"
     REFUNDS_APPROVE = "refunds:approve"
     EMAIL_SEND = "email:send"
+    POLICIES_MANAGE = "policies:manage"
 
 
 # A new scope is granted to nobody until it is added here by name.
@@ -50,6 +51,7 @@ ROLE_SCOPES: dict[UserRole, frozenset[Scope]] = {
             Scope.REFUNDS_REQUEST,
             Scope.REFUNDS_APPROVE,
             Scope.EMAIL_SEND,
+            Scope.POLICIES_MANAGE,
         }
     ),
 }

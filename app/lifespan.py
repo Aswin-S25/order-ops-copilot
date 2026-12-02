@@ -7,6 +7,7 @@ from fastapi import FastAPI
 from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
+from agent.llm_gateway import Embedder, OpenAIEmbedder, create_openai_client
 from app.config import Settings
 from app.redis_client import create_redis
 from db.engine import create_engine
@@ -20,6 +21,7 @@ class AppState(TypedDict):
     db_engine: AsyncEngine
     db_sessions: async_sessionmaker[AsyncSession]
     redis: Redis
+    embedder: Embedder
 
 
 def make_lifespan(settings: Settings) -> Callable[[FastAPI], AbstractAsyncContextManager[AppState]]:
@@ -27,6 +29,7 @@ def make_lifespan(settings: Settings) -> Callable[[FastAPI], AbstractAsyncContex
     async def lifespan(app: FastAPI) -> AsyncIterator[AppState]:
         engine = create_engine(settings)
         redis = create_redis(settings)
+        openai_client = create_openai_client(settings)
         logger.info("startup_completed", env=settings.env)
         try:
             yield {
@@ -34,10 +37,12 @@ def make_lifespan(settings: Settings) -> Callable[[FastAPI], AbstractAsyncContex
                 "db_engine": engine,
                 "db_sessions": create_session_factory(engine),
                 "redis": redis,
+                "embedder": OpenAIEmbedder(openai_client, settings.openai_embedding_model),
             }
         finally:
             await redis.aclose()
             await engine.dispose()
+            await openai_client.close()
             logger.info("shutdown_completed")
 
     return lifespan

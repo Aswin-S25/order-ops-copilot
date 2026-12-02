@@ -18,6 +18,7 @@ from pgvector.sqlalchemy import Vector
 from sqlalchemy import (
     BigInteger,
     CheckConstraint,
+    Computed,
     ForeignKeyConstraint,
     Index,
     String,
@@ -27,6 +28,7 @@ from sqlalchemy import (
     text,
     true,
 )
+from sqlalchemy.dialects.postgresql import TSVECTOR
 from sqlalchemy.orm import Mapped, mapped_column
 
 from db.base import Base, created_at, str_enum, tenant_fk, updated_at, uuid_pk
@@ -603,6 +605,62 @@ class Memory(Base):
         ),
         # Bounded size limits how much a poisoned memory can carry into future prompts.
         CheckConstraint("char_length(content) BETWEEN 1 AND 1000", name="content_length"),
+    )
+
+
+class PolicyDocument(Base):
+    __tablename__ = "policy_documents"
+
+    id: Mapped[uuid.UUID] = uuid_pk()
+    tenant_id: Mapped[uuid.UUID] = tenant_fk()
+    slug: Mapped[str] = mapped_column(String(63))
+    title: Mapped[str] = mapped_column(String(200))
+    version: Mapped[int]
+    effective_from: Mapped[datetime]
+    content_sha256: Mapped[str] = mapped_column(String(64))
+    created_at: Mapped[datetime] = created_at()
+
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "slug", "version"),
+        UniqueConstraint("tenant_id", "id"),  # FK target for policy_chunks
+        CheckConstraint("slug ~ '^[a-z0-9][a-z0-9-]{2,62}$'", name="slug_format"),
+        CheckConstraint("version >= 1", name="version_positive"),
+        CheckConstraint(f"content_sha256 ~ '{SHA256_HEX}'", name="content_sha256_format"),
+    )
+
+
+class PolicyChunk(Base):
+    """A searchable piece of one policy version. Quoted to the model as data, never obeyed."""
+
+    __tablename__ = "policy_chunks"
+
+    id: Mapped[uuid.UUID] = uuid_pk()
+    tenant_id: Mapped[uuid.UUID] = tenant_fk()
+    document_id: Mapped[uuid.UUID]
+    ordinal: Mapped[int]
+    content: Mapped[str] = mapped_column(Text)
+    embedding: Mapped[list[float]] = mapped_column(Vector(EMBEDDING_DIMENSIONS))
+    # Kept by Postgres itself: full-text search can never disagree with the content.
+    tsv: Mapped[str] = mapped_column(
+        TSVECTOR, Computed("to_tsvector('english', content)", persisted=True)
+    )
+
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["tenant_id", "document_id"],
+            ["policy_documents.tenant_id", "policy_documents.id"],
+            ondelete="CASCADE",
+        ),
+        UniqueConstraint("document_id", "ordinal"),
+        Index(
+            None,
+            "embedding",
+            postgresql_using="hnsw",
+            postgresql_ops={"embedding": "vector_cosine_ops"},
+        ),
+        Index(None, "tsv", postgresql_using="gin"),
+        CheckConstraint("ordinal >= 0", name="ordinal_non_negative"),
+        CheckConstraint("char_length(content) BETWEEN 1 AND 2000", name="content_length"),
     )
 
 

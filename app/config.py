@@ -27,6 +27,7 @@ class Settings(BaseSettings):
 
     openai_api_key: SecretStr
     openai_model: str = Field(min_length=1)
+    openai_embedding_model: str = Field(default="text-embedding-3-small", min_length=1)
 
     jwt_secret: SecretStr = Field(min_length=32)
     access_token_ttl_seconds: int = Field(default=900, ge=60, le=3600)

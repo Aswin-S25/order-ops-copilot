@@ -1,8 +1,11 @@
 """Shared test helpers (plain functions, importable as tests.support)."""
 
 import asyncio
+import hashlib
+import math
+import re
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -14,9 +17,11 @@ from sqlalchemy import insert, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import create_async_engine
 
+from agent.llm_gateway import LLMError
 from app.config import MigrationSettings, Settings
 from db.engine import create_engine
 from db.models import (
+    EMBEDDING_DIMENSIONS,
     AgentRun,
     AgentStep,
     Approval,
@@ -334,3 +339,29 @@ class MockMailer:
         self.delivered.setdefault(email.idempotency_key, email)
         if self.after_send is not None:
             self.after_send()
+
+
+def word_vector(text: str) -> list[float]:
+    """A unit vector with one dimension per hashed word: shared words mean similar vectors."""
+    vector = [0.0] * EMBEDDING_DIMENSIONS
+    for word in re.findall(r"[a-z0-9]+", text.lower()):
+        vector[int(hashlib.sha256(word.encode()).hexdigest(), 16) % EMBEDDING_DIMENSIONS] += 1.0
+    norm = math.sqrt(sum(x * x for x in vector)) or 1.0
+    return [x / norm for x in vector]
+
+
+class FakeEmbedder:
+    """Stands in for the embedding model: deterministic, offline and free.
+
+    `failing` makes every call raise as the gateway does when the provider is down.
+    """
+
+    def __init__(self, *, failing: bool = False) -> None:
+        self.failing = failing
+        self.calls: list[list[str]] = []
+
+    async def embed(self, texts: Sequence[str]) -> list[list[float]]:
+        self.calls.append(list(texts))
+        if self.failing:
+            raise LLMError("UNAVAILABLE")
+        return [word_vector(text) for text in texts]

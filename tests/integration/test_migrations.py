@@ -130,6 +130,10 @@ def test_the_dispatch_index_holds_only_pending_emails(at_head: None) -> None:
         "DELETE FROM audit_log",
         "UPDATE alembic_version SET version_num = '0001'",
         "DELETE FROM email_outbox",
+        "UPDATE policy_documents SET title = 'edited'",
+        "DELETE FROM policy_documents",
+        "UPDATE policy_chunks SET content = 'edited'",
+        "DELETE FROM policy_chunks",
     ],
 )
 def test_runtime_role_cannot_rewrite_history(at_head: None, statement: str) -> None:

@@ -7,6 +7,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
+from agent.llm_gateway import Embedder
 from app.auth import AuthContext, Scope, TokenError, verify_access_token
 from app.config import Settings
 from app.errors import AuthenticationError, ForbiddenError
@@ -26,6 +27,10 @@ def get_db_sessions(request: Request) -> async_sessionmaker[AsyncSession]:
     return request.state.db_sessions
 
 
+def get_embedder(request: Request) -> Embedder:
+    return request.state.embedder
+
+
 def get_redis(request: Request) -> Redis:
     return request.state.redis
 
@@ -33,6 +38,7 @@ def get_redis(request: Request) -> Redis:
 AppSettingsDep = Annotated[Settings, Depends(get_app_settings)]
 DbEngineDep = Annotated[AsyncEngine, Depends(get_db_engine)]
 DbSessionsDep = Annotated[async_sessionmaker[AsyncSession], Depends(get_db_sessions)]
+EmbedderDep = Annotated[Embedder, Depends(get_embedder)]
 RedisDep = Annotated[Redis, Depends(get_redis)]
 
 _bearer = HTTPBearer(auto_error=False)
