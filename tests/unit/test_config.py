@@ -15,7 +15,7 @@ VALID_ENV = {
 @pytest.fixture
 def env(monkeypatch: pytest.MonkeyPatch) -> pytest.MonkeyPatch:
     # Hermetic: values from the developer's shell must not change test outcomes.
-    for key in ("ENV", "LOG_LEVEL", "ACCESS_TOKEN_TTL_SECONDS"):
+    for key in ("ENV", "LOG_LEVEL", "ACCESS_TOKEN_TTL_SECONDS", "OPENAI_REASONING_EFFORT"):
         monkeypatch.delenv(key, raising=False)
     for key, value in VALID_ENV.items():
         monkeypatch.setenv(key, value)
@@ -111,3 +111,20 @@ def test_migration_settings_reject_sync_driver_without_leaking_password(
     with pytest.raises(ValidationError) as exc_info:
         MigrationSettings(_env_file=None)
     assert "owner-secret" not in str(exc_info.value)
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [(None, "low"), ("high", "high"), ("", None)],
+    ids=["default", "set", "empty-means-no-reasoning"],
+)
+def test_reasoning_effort(env: pytest.MonkeyPatch, value: str | None, expected: str | None) -> None:
+    if value is not None:
+        env.setenv("OPENAI_REASONING_EFFORT", value)
+    assert load().openai_reasoning_effort == expected
+
+
+def test_reasoning_effort_is_one_lower_case_word(env: pytest.MonkeyPatch) -> None:
+    env.setenv("OPENAI_REASONING_EFFORT", "High; drop")
+    with pytest.raises(ValidationError):
+        load()

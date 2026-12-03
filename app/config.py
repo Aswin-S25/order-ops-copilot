@@ -28,6 +28,7 @@ class Settings(BaseSettings):
     openai_api_key: SecretStr
     openai_model: str = Field(min_length=1)
     openai_embedding_model: str = Field(default="text-embedding-3-small", min_length=1)
+    openai_reasoning_effort: str | None = Field(default="low", pattern="^[a-z]+$")
 
     jwt_secret: SecretStr = Field(min_length=32)
     access_token_ttl_seconds: int = Field(default=900, ge=60, le=3600)
@@ -45,6 +46,11 @@ class Settings(BaseSettings):
         if not value.get_secret_value().startswith(("redis://", "rediss://")):
             raise ValueError("REDIS_URL must use redis:// or rediss://")
         return value
+
+    @field_validator("openai_reasoning_effort", mode="before")
+    @classmethod
+    def _empty_means_none(cls, value: object) -> object:
+        return None if value == "" else value
 
 
 class MigrationSettings(BaseSettings):

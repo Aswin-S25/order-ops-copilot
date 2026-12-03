@@ -1,4 +1,4 @@
-"""The embedding gateway over a fake transport: batching, ordering, validation, errors."""
+"""The gateway over a fake transport: embeddings, the tool check and model turns."""
 
 import asyncio
 import json
@@ -11,10 +11,23 @@ from openai import AsyncOpenAI
 
 from agent.llm_gateway import (
     EMBEDDING_BATCH,
+    TURN_TIMEOUT_SECONDS,
     LLMError,
+    ModelRequest,
+    ModelTurn,
     OpenAIEmbedder,
+    OpenAIModel,
     ToolCheck,
+    Usage,
     check_tools,
+    cost_usd_micros,
+    parse_turn,
+)
+from tests.support import (
+    function_call_item,
+    message_item,
+    reasoning_item,
+    response_body,
 )
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -205,4 +218,217 @@ def test_other_failures_of_the_check_are_llm_errors(reply: Any, code: str) -> No
     with pytest.raises(LLMError) as error:
         check(reply)
     assert error.value.code == code
+    assert error.value.__cause__ is None
+
+
+# ---------------------------------------------------------------- model turns
+
+REQUEST = ModelRequest(
+    instructions="Answer briefly.",
+    input_items=[{"role": "user", "content": "Where is ORD-1001?"}],
+    tools=[TOOL],
+)
+
+
+SENT: list[httpx2.Request] = []
+
+
+def turn(
+    reply: Any,
+    request: ModelRequest = REQUEST,
+    *,
+    model: str = "gpt-5-mini",
+    effort: str | None = "low",
+) -> tuple[ModelTurn, list[dict[str, Any]]]:
+    bodies: list[dict[str, Any]] = []
+    SENT.clear()
+
+    def handle(request: httpx2.Request) -> httpx2.Response:
+        SENT.append(request)
+        bodies.append(json.loads(request.content))
+        return reply(bodies[-1])
+
+    async def run() -> ModelTurn:
+        http = httpx2.AsyncClient(transport=httpx2.MockTransport(handle))
+        async with AsyncOpenAI(api_key=API_KEY, http_client=http, max_retries=0) as client:
+            return await OpenAIModel(client, model, effort).respond(request)
+
+    return asyncio.run(run()), bodies
+
+
+def answer(*items: dict[str, Any], **usage: Any) -> Any:
+    return lambda _: httpx2.Response(200, json=response_body(*items, **usage))
+
+
+def test_a_turn_sends_the_whole_input_and_stores_nothing() -> None:
+    _, [body] = turn(answer(message_item("Shipped.")))
+
+    assert body == {
+        "model": "gpt-5-mini",
+        "instructions": "Answer briefly.",
+        "input": REQUEST.input_items,
+        "tools": [TOOL],
+        "tool_choice": "auto",
+        "parallel_tool_calls": True,
+        "max_output_tokens": 4096,
+        "store": False,
+        "reasoning": {"effort": "low"},
+        "include": ["reasoning.encrypted_content"],
+    }
+
+
+def test_a_turn_may_take_a_minute_where_embeddings_get_twenty_seconds() -> None:
+    turn(answer(message_item("Shipped.")))
+    assert SENT[0].extensions["timeout"]["read"] == TURN_TIMEOUT_SECONDS == 60.0
+
+
+def test_without_a_reasoning_effort_no_reasoning_is_asked_for() -> None:
+    _, [body] = turn(answer(message_item("Shipped.")), effort=None)
+    assert "reasoning" not in body and "include" not in body
+
+
+def test_without_tools_no_tool_options_are_sent() -> None:
+    request = ModelRequest(instructions="x", input_items=REQUEST.input_items, tools=[])
+    _, [body] = turn(answer(message_item("Hello.")), request)
+    assert not {"tools", "tool_choice", "parallel_tool_calls"} & set(body)
+
+
+def test_tools_can_be_switched_off_for_a_final_answer() -> None:
+    request = ModelRequest(
+        instructions="x", input_items=REQUEST.input_items, tools=[TOOL], tool_choice="none"
+    )
+    _, [body] = turn(answer(message_item("Done.")), request)
+    assert body["tool_choice"] == "none"
+
+
+def test_output_items_come_back_exactly_as_openai_sent_them() -> None:
+    reasoning = {**reasoning_item(), "a_field_added_later": {"kept": True}}
+    call = function_call_item("get_order", {"order_number": "ORD-1001"})
+
+    result, _ = turn(answer(reasoning, call))
+
+    # Unknown fields and the encrypted reasoning survive: the next turn replays them.
+    assert result.output_items == [reasoning, call]
+
+
+def test_calls_and_text_are_read_from_the_items_in_order() -> None:
+    first = function_call_item("get_order", {"order_number": "ORD-1001"}, "call_1")
+    second = function_call_item("list_recent_orders", {"limit": None}, "call_2")
+
+    result, _ = turn(answer(reasoning_item(), first, second, message_item("Checking.")))
+
+    assert [(c.call_id, c.name, json.loads(c.arguments)) for c in result.function_calls] == [
+        ("call_1", "get_order", {"order_number": "ORD-1001"}),
+        ("call_2", "list_recent_orders", {"limit": None}),
+    ]
+    assert result.text == "Checking."
+    assert result.incomplete_reason is None
+
+
+def test_a_refusal_is_what_the_user_reads() -> None:
+    refusal = {
+        **message_item(""),
+        "content": [{"type": "refusal", "refusal": "I can't help with that."}],
+    }
+    result, _ = turn(answer(refusal))
+    assert result.text == "I can't help with that."
+
+
+def test_an_incomplete_turn_says_why() -> None:
+    result, _ = turn(answer(reasoning_item(), incomplete="max_output_tokens"))
+    assert (result.incomplete_reason, result.text, result.function_calls) == (
+        "max_output_tokens",
+        "",
+        [],
+    )
+
+
+def test_usage_and_cost_are_counted() -> None:
+    result, _ = turn(
+        answer(
+            message_item("Shipped."),
+            input_tokens=1000,
+            cached_tokens=400,
+            output_tokens=500,
+            reasoning_tokens=300,
+            model="gpt-5-mini-2025-08-07",
+        )
+    )
+    assert result.usage == Usage(
+        input_tokens=1000, cached_tokens=400, output_tokens=500, reasoning_tokens=300
+    )
+    assert result.model == "gpt-5-mini-2025-08-07"
+    assert result.cost_usd_micros == 1_160  # 600 × 0.25 + 400 × 0.025 + 500 × 2.00
+
+
+@pytest.mark.parametrize(
+    ("model", "usage", "micros"),
+    [
+        pytest.param("gpt-5", (1_000_000, 0, 0), 1_250_000, id="a-million-input-tokens"),
+        pytest.param("gpt-5", (0, 0, 1_000_000), 10_000_000, id="a-million-output-tokens"),
+        pytest.param("gpt-5-nano", (100, 100, 0), 1, id="cached-rounds-half-up"),
+        pytest.param("gpt-5-nano", (0, 0, 1), 0, id="under-half-rounds-down"),
+        pytest.param("gpt-5-mini-2025-08-07", (0, 0, 1), 2, id="a-dated-snapshot"),
+        pytest.param("test-model", (1000, 0, 1000), None, id="unknown-model"),
+    ],
+)
+def test_cost_in_micro_usd(model: str, usage: tuple[int, int, int], micros: int | None) -> None:
+    tokens_in, cached, tokens_out = usage
+    counted = Usage(
+        input_tokens=tokens_in, cached_tokens=cached, output_tokens=tokens_out, reasoning_tokens=0
+    )
+    assert cost_usd_micros(model, counted) == micros
+
+
+def malformed(change: str) -> bytes:
+    body = response_body(function_call_item("get_order", {}))
+    if change == "no-usage":
+        del body["usage"]
+    elif change == "call-without-id":
+        del body["output"][0]["call_id"]
+    elif change == "failed":
+        body["status"] = "failed"
+    elif change == "output-not-a-list":
+        body["output"] = {"type": "message"}
+    elif change == "item-not-an-object":
+        body["output"] = ["text"]
+    elif change == "content-part-not-an-object":
+        body["output"] = [{**message_item("x"), "content": ["x"]}]
+    else:
+        return b"{not json"
+    return json.dumps(body).encode()
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "no-usage",
+        "call-without-id",
+        "failed",
+        "output-not-a-list",
+        "item-not-an-object",
+        "content-part-not-an-object",
+        "json",
+    ],
+)
+def test_a_malformed_response_is_a_bad_response(change: str) -> None:
+    with pytest.raises(LLMError) as error:
+        parse_turn(malformed(change), priced_as="gpt-5-mini")
+    assert error.value.code == "BAD_RESPONSE"
+    assert error.value.__cause__ is None
+
+
+@pytest.mark.parametrize(
+    ("reply", "code"),
+    [
+        pytest.param(status(429), "RATE_LIMITED", id="429"),
+        pytest.param(status(500), "UNAVAILABLE", id="500"),
+        pytest.param(status(400), "REJECTED", id="400"),
+        pytest.param(connection_refused, "UNAVAILABLE", id="connection"),
+    ],
+)
+def test_a_failed_turn_is_a_code_without_the_providers_text(reply: Any, code: str) -> None:
+    with pytest.raises(LLMError) as error:
+        turn(reply)
+    assert (error.value.code, str(error.value)) == (code, code)
     assert error.value.__cause__ is None

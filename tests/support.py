@@ -2,6 +2,7 @@
 
 import asyncio
 import hashlib
+import json
 import math
 import re
 import uuid
@@ -17,7 +18,7 @@ from sqlalchemy import insert, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import create_async_engine
 
-from agent.llm_gateway import LLMError
+from agent.llm_gateway import LLMError, ModelRequest, ModelTurn, parse_turn
 from app.config import MigrationSettings, Settings
 from db.engine import create_engine
 from db.models import (
@@ -404,3 +405,80 @@ def assert_strict_schema(schema: dict[str, Any]) -> None:
     """Raise unless OpenAI strict mode accepts `schema` as a tool's parameters."""
     assert schema["type"] == "object"  # a root anyOf is not allowed
     assert_strict_node(schema)
+
+
+Item = dict[str, Any]
+
+
+# The model, scripted: response bodies shaped like the Responses API's, parsed by the
+# gateway's own parse_turn, so a test drives the loop exactly as OpenAI would.
+def function_call_item(name: str, arguments: dict[str, Any], call_id: str | None = None) -> Item:
+    return {
+        "type": "function_call",
+        "id": f"fc_{uuid.uuid4().hex}",
+        "call_id": call_id or f"call_{uuid.uuid4().hex[:12]}",
+        "name": name,
+        "arguments": json.dumps(arguments),
+        "status": "completed",
+    }
+
+
+def message_item(text: str) -> Item:
+    return {
+        "type": "message",
+        "id": f"msg_{uuid.uuid4().hex}",
+        "role": "assistant",
+        "status": "completed",
+        "content": [{"type": "output_text", "text": text, "annotations": []}],
+    }
+
+
+def reasoning_item() -> Item:
+    return {
+        "type": "reasoning",
+        "id": f"rs_{uuid.uuid4().hex}",
+        "summary": [],
+        "encrypted_content": "gAAAA-not-really-encrypted",
+    }
+
+
+def response_body(
+    *items: Item,
+    input_tokens: int = 100,
+    cached_tokens: int = 0,
+    output_tokens: int = 20,
+    reasoning_tokens: int = 0,
+    incomplete: str | None = None,
+    model: str = "test-model",
+) -> dict[str, Any]:
+    return {
+        "id": f"resp_{uuid.uuid4().hex}",
+        "object": "response",
+        "created_at": 0,
+        "model": model,
+        "status": "incomplete" if incomplete else "completed",
+        "incomplete_details": {"reason": incomplete} if incomplete else None,
+        "output": list(items),
+        "usage": {
+            "input_tokens": input_tokens,
+            "input_tokens_details": {"cached_tokens": cached_tokens},
+            "output_tokens": output_tokens,
+            "output_tokens_details": {"reasoning_tokens": reasoning_tokens},
+            "total_tokens": input_tokens + output_tokens,
+        },
+    }
+
+
+class ScriptedModel:
+    """Stands in for OpenAIModel: answers each turn with the next scripted response body."""
+
+    def __init__(self, *bodies: dict[str, Any], model: str = "test-model") -> None:
+        self.bodies = list(bodies)
+        self.model = model
+        self.requests: list[ModelRequest] = []
+
+    async def respond(self, request: ModelRequest) -> ModelTurn:
+        self.requests.append(request)
+        if not self.bodies:
+            raise AssertionError("the model was asked for more turns than the test scripted")
+        return parse_turn(json.dumps(self.bodies.pop(0)).encode(), priced_as=self.model)
