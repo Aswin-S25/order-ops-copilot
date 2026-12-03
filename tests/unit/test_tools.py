@@ -1,9 +1,12 @@
 """The tool catalog as the model will see it, without a database."""
 
+import types
+import typing
 import uuid
 from typing import Any
 
 import pytest
+from pydantic import BaseModel
 
 from app.auth import AuthContext, Scope
 from db.models import UserRole
@@ -93,3 +96,35 @@ def test_a_principal_without_a_scope_is_not_offered_that_tool() -> None:
 )
 def test_amounts_carry_minor_units_and_a_figure_to_read_out(minor: int, display: str) -> None:
     assert Amount.of(minor, "INR") == Amount(amount_minor=minor, currency="INR", display=display)
+
+
+# What a tool must never hand the model: whose data it is (identity comes from the context,
+# ADR-0005), credentials, and text a buyer wrote (an injection fixture lives there).
+NEVER_RETURNED = IDENTITY_FIELDS | {
+    "buyer_note",
+    "password_hash",
+    "requested_by",
+    "decided_by",
+    "idempotency_key",
+}
+
+
+def result_fields(annotation: Any) -> set[str]:
+    """Every field name of a result model, through nested models, lists and optionals."""
+    if isinstance(annotation, type) and issubclass(annotation, BaseModel):
+        names = set(annotation.model_fields)
+        for field in annotation.model_fields.values():
+            names |= result_fields(field.annotation)
+        return names
+    if isinstance(annotation, types.UnionType) or typing.get_origin(annotation) is not None:
+        return set().union(*(result_fields(arg) for arg in typing.get_args(annotation)))
+    return set()
+
+
+@pytest.mark.security
+@pytest.mark.parametrize("spec", TOOLS, ids=NAMES)
+def test_no_result_carries_identity_credentials_or_buyer_text(spec: Any) -> None:
+    returned = typing.get_type_hints(spec.fn)["return"]
+    names = result_fields(returned)
+    assert "order_id" in names or "passages" in names or "email_id" in names  # not vacuous
+    assert not names & NEVER_RETURNED
