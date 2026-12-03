@@ -5,7 +5,8 @@ The API key is unwrapped here and nowhere else, and provider error text never le
 """
 
 from collections.abc import Sequence
-from typing import Protocol
+from dataclasses import dataclass
+from typing import Any, Protocol
 
 import openai
 from openai import AsyncOpenAI
@@ -70,3 +71,37 @@ class OpenAIEmbedder:
                 raise LLMError("BAD_RESPONSE")
             vectors.extend(item.embedding for item in data)
         return vectors
+
+
+@dataclass(frozen=True)
+class ToolCheck:
+    """OpenAI's own verdict on a set of tool definitions."""
+
+    accepted: bool
+    code: str | None = None  # e.g. invalid_function_parameters
+    param: str | None = None  # which part was refused, e.g. tools[3].parameters
+
+
+async def check_tools(client: AsyncOpenAI, model: str, tools: list[dict[str, Any]]) -> ToolCheck:
+    """Send the tools in one small request, so the provider's validator judges the schemas.
+
+    A refusal returns the provider's code and the parameter it points at, never its message:
+    those two are enough to find the tool, and the message can quote what was sent.
+    """
+    try:
+        await client.responses.create(
+            model=model,
+            input="Reply with the word OK.",
+            tools=tools,
+            max_output_tokens=16,
+            store=False,
+        )
+    except (openai.BadRequestError, openai.NotFoundError) as error:
+        return ToolCheck(accepted=False, code=error.code, param=error.param)
+    except openai.RateLimitError:
+        raise LLMError("RATE_LIMITED") from None
+    except (openai.APIConnectionError, openai.InternalServerError):
+        raise LLMError("UNAVAILABLE") from None
+    except openai.APIError:
+        raise LLMError("REJECTED") from None
+    return ToolCheck(accepted=True)

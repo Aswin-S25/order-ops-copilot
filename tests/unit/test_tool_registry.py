@@ -12,6 +12,7 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, HttpUrl
 
 from app.auth import AuthContext, Scope
 from db.models import UserRole
+from tests.support import assert_strict_schema
 from tools.registry import (
     Registry,
     SideEffect,
@@ -25,44 +26,6 @@ from tools.registry import (
 FORBID = ConfigDict(extra="forbid")
 BUYER = AuthContext.for_user(uuid.uuid4(), uuid.uuid4(), UserRole.BUYER)
 SUPPORT = AuthContext.for_user(uuid.uuid4(), uuid.uuid4(), UserRole.SUPPORT)
-
-# ---------------------------------------------------------------- the strict-mode rules
-# Written from OpenAI's Structured Outputs documentation, independently of the converter.
-STRICT_KEYWORDS = {
-    "type", "description", "enum", "properties", "required", "additionalProperties",
-    "items", "anyOf", "minItems", "maxItems", "pattern", "format", "minimum", "maximum",
-    "exclusiveMinimum", "exclusiveMaximum", "multipleOf",
-}  # fmt: skip
-STRICT_FORMATS = {"date-time", "time", "date", "duration", "email", "hostname", "ipv4", "ipv6"}
-STRICT_FORMATS |= {"uuid"}
-TYPES = {"object", "array", "string", "number", "integer", "boolean", "null"}
-
-
-def assert_strict(schema: dict[str, Any], depth: int = 0) -> None:
-    assert depth <= 10, "strict mode allows 10 levels of nesting"
-    assert set(schema) <= STRICT_KEYWORDS, set(schema) - STRICT_KEYWORDS
-    if "anyOf" in schema:
-        for branch in schema["anyOf"]:
-            assert_strict(branch, depth + 1)
-        return
-    assert schema["type"] in TYPES
-    if "format" in schema:
-        assert schema["format"] in STRICT_FORMATS
-    if "enum" in schema:
-        assert schema["enum"]
-    if schema["type"] == "object":
-        assert schema["additionalProperties"] is False
-        assert schema["required"] == list(schema["properties"])
-        for value in schema["properties"].values():
-            assert_strict(value, depth + 1)
-    if schema["type"] == "array":
-        assert_strict(schema["items"], depth + 1)
-
-
-def assert_strict_root(schema: dict[str, Any]) -> None:
-    assert schema["type"] == "object"  # a root anyOf is not allowed
-    assert_strict(schema)
-
 
 # ---------------------------------------------------------------- argument models
 
@@ -144,7 +107,7 @@ def test_a_typical_arguments_model_becomes_a_strict_schema() -> None:
 
 @pytest.mark.parametrize("model", [RefundArgs, Empty, Window, Line])
 def test_every_schema_passes_the_strict_mode_rules(model: type[BaseModel]) -> None:
-    assert_strict_root(strict_schema(model))
+    assert_strict_schema(strict_schema(model))
 
 
 def test_the_dropped_keywords_are_still_enforced_by_pydantic() -> None:
@@ -338,8 +301,10 @@ ORDER = uuid.UUID("00000000-0000-0000-0000-000000001042")
 
 
 def context(auth: AuthContext = BUYER) -> ToolContext:
-    sessions: Any = None  # none of these tools touches the database
-    return ToolContext(auth, sessions, uuid.uuid4(), "call_abc", datetime(2026, 12, 3, tzinfo=UTC))
+    unused: Any = None  # none of these tools touches the database, a model or a carrier
+    return ToolContext(
+        auth, unused, uuid.uuid4(), "call_abc", datetime(2026, 12, 3, tzinfo=UTC), unused, unused
+    )
 
 
 def call(registry: Registry, name: str, arguments: str, auth: AuthContext = BUYER) -> ToolResult:

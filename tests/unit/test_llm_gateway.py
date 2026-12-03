@@ -9,7 +9,13 @@ import httpx2
 import pytest
 from openai import AsyncOpenAI
 
-from agent.llm_gateway import EMBEDDING_BATCH, LLMError, OpenAIEmbedder
+from agent.llm_gateway import (
+    EMBEDDING_BATCH,
+    LLMError,
+    OpenAIEmbedder,
+    ToolCheck,
+    check_tools,
+)
 
 ROOT = Path(__file__).resolve().parents[2]
 DIMENSIONS = 4
@@ -120,3 +126,83 @@ def test_only_the_gateway_imports_openai() -> None:
         )
     )
     assert importers == ["agent/llm_gateway.py"]
+
+
+def check(reply: Any) -> tuple[ToolCheck, list[httpx2.Request]]:
+    requests: list[httpx2.Request] = []
+
+    def handle(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        return reply(json.loads(request.content))
+
+    async def run() -> ToolCheck:
+        http = httpx2.AsyncClient(transport=httpx2.MockTransport(handle))
+        async with AsyncOpenAI(api_key=API_KEY, http_client=http, max_retries=0) as client:
+            return await check_tools(client, "test-model", [TOOL])
+
+    return asyncio.run(run()), requests
+
+
+TOOL = {
+    "type": "function",
+    "name": "get_order",
+    "description": "d",
+    "parameters": {"type": "object"},
+    "strict": True,
+}
+
+
+def accepted(body: dict[str, Any]) -> httpx2.Response:
+    return httpx2.Response(
+        200,
+        json={
+            "id": "resp_1",
+            "object": "response",
+            "created_at": 0,
+            "status": "completed",
+            "model": body["model"],
+            "output": [],
+        },
+    )
+
+
+def test_the_tools_go_to_openai_once_with_nothing_stored() -> None:
+    result, requests = check(accepted)
+
+    assert result == ToolCheck(accepted=True)
+    [request] = requests
+    body = json.loads(request.content)
+    assert (request.url.path, body["tools"], body["store"]) == ("/v1/responses", [TOOL], False)
+
+
+def test_a_refused_schema_names_the_tool_but_not_the_providers_message() -> None:
+    def refused(_: dict[str, Any]) -> httpx2.Response:
+        error = {
+            "message": f"Invalid schema for function 'get_order' (key {API_KEY})",
+            "type": "invalid_request_error",
+            "param": "tools[0].parameters",
+            "code": "invalid_function_parameters",
+        }
+        return httpx2.Response(400, json={"error": error})
+
+    result, _ = check(refused)
+    assert result == ToolCheck(
+        accepted=False, code="invalid_function_parameters", param="tools[0].parameters"
+    )
+    assert API_KEY not in repr(result)
+
+
+@pytest.mark.parametrize(
+    ("reply", "code"),
+    [
+        pytest.param(status(429), "RATE_LIMITED", id="429"),
+        pytest.param(status(500), "UNAVAILABLE", id="500"),
+        pytest.param(status(401), "REJECTED", id="401"),
+        pytest.param(connection_refused, "UNAVAILABLE", id="connection"),
+    ],
+)
+def test_other_failures_of_the_check_are_llm_errors(reply: Any, code: str) -> None:
+    with pytest.raises(LLMError) as error:
+        check(reply)
+    assert error.value.code == code
+    assert error.value.__cause__ is None

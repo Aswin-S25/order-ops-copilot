@@ -365,3 +365,42 @@ class FakeEmbedder:
         if self.failing:
             raise LLMError("UNAVAILABLE")
         return [word_vector(text) for text in texts]
+
+
+# OpenAI strict mode, written from the Structured Outputs documentation and independently
+# of tools/registry.py, so it can catch the converter being wrong.
+STRICT_KEYWORDS = {
+    "type", "description", "enum", "properties", "required", "additionalProperties",
+    "items", "anyOf", "minItems", "maxItems", "pattern", "format", "minimum", "maximum",
+    "exclusiveMinimum", "exclusiveMaximum", "multipleOf",
+}  # fmt: skip
+STRICT_FORMATS = {"date-time", "time", "date", "duration", "email", "hostname", "ipv4", "ipv6"}
+STRICT_FORMATS |= {"uuid"}
+STRICT_TYPES = {"object", "array", "string", "number", "integer", "boolean", "null"}
+
+
+def assert_strict_node(schema: dict[str, Any], depth: int = 0) -> None:
+    assert depth <= 10, "strict mode allows 10 levels of nesting"
+    assert set(schema) <= STRICT_KEYWORDS, set(schema) - STRICT_KEYWORDS
+    if "anyOf" in schema:
+        for branch in schema["anyOf"]:
+            assert_strict_node(branch, depth + 1)
+        return
+    assert schema["type"] in STRICT_TYPES
+    if "format" in schema:
+        assert schema["format"] in STRICT_FORMATS
+    if "enum" in schema:
+        assert schema["enum"]
+    if schema["type"] == "object":
+        assert schema["additionalProperties"] is False
+        assert schema["required"] == list(schema["properties"])
+        for value in schema["properties"].values():
+            assert_strict_node(value, depth + 1)
+    if schema["type"] == "array":
+        assert_strict_node(schema["items"], depth + 1)
+
+
+def assert_strict_schema(schema: dict[str, Any]) -> None:
+    """Raise unless OpenAI strict mode accepts `schema` as a tool's parameters."""
+    assert schema["type"] == "object"  # a root anyOf is not allowed
+    assert_strict_node(schema)

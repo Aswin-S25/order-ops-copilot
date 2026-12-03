@@ -11,7 +11,9 @@ from typing import Any
 from pydantic import BaseModel, ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from agent.llm_gateway import Embedder
 from app.auth import AuthContext, Scope
+from services.carrier import CarrierClient
 
 NAME = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 CODE = re.compile(r"^[A-Z][A-Z0-9_]*$")
@@ -118,6 +120,8 @@ class ToolContext:
     run_id: uuid.UUID
     call_id: str
     now: datetime
+    embedder: Embedder
+    carrier: CarrierClient
 
 
 class ToolError(Exception):

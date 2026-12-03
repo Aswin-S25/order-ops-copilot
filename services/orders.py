@@ -50,6 +50,15 @@ async def get_order(
     return OrderDetails(order=order, items=list(items))
 
 
+async def get_order_by_number(
+    session: AsyncSession, auth: AuthContext, order_number: str
+) -> OrderDetails | None:
+    order_id = await session.scalar(
+        visible_orders(auth).where(Order.order_number == order_number).with_only_columns(Order.id)
+    )
+    return None if order_id is None else await get_order(session, auth, order_id)
+
+
 async def list_recent_orders(
     session: AsyncSession, auth: AuthContext, *, limit: int, after: OrderPosition | None = None
 ) -> OrderPage:
