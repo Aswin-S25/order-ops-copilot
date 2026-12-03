@@ -112,7 +112,7 @@ def test_only_the_gateway_imports_openai() -> None:
     # Architecture rule (§4): one place owns the provider, its retries, keys and costs.
     importers = sorted(
         str(path.relative_to(ROOT))
-        for folder in ("agent", "app", "db", "services", "mock_carrier")
+        for folder in ("agent", "app", "db", "services", "mock_carrier", "evals")
         for path in (ROOT / folder).rglob("*.py")
         if any(
             line.strip().startswith(("import openai", "from openai"))

@@ -127,12 +127,21 @@ async def latest_version(
     )
 
 
-def is_same(stored: PolicyDocument, document: PolicyDocumentIn, digest: str) -> bool:
-    """Same text, title and effective date: uploading it again adds nothing."""
-    return (stored.content_sha256, stored.title, stored.effective_from) == (
-        digest,
-        document.title,
-        document.effective_from,
+async def same_version(
+    session: AsyncSession, tenant_id: uuid.UUID, document: PolicyDocumentIn, digest: str
+) -> PolicyDocument | None:
+    """A stored version, of any age, with the same text, title and effective date."""
+    return await session.scalar(
+        select(PolicyDocument)
+        .where(
+            PolicyDocument.tenant_id == tenant_id,
+            PolicyDocument.slug == document.slug,
+            PolicyDocument.content_sha256 == digest,
+            PolicyDocument.title == document.title,
+            PolicyDocument.effective_from == document.effective_from,
+        )
+        .order_by(PolicyDocument.version)
+        .limit(1)
     )
 
 
@@ -146,15 +155,18 @@ async def ingest_policy(
     document: PolicyDocumentIn,
     embedder: Embedder,
 ) -> IngestedPolicy:
-    """Store the document as the slug's next version, unless it is already the latest.
+    """Store the document as the slug's next version, unless that exact version is stored.
+
+    Older versions count too: loading a corpus that holds v1 and v2 a second time must not
+    store v1 again as v3.
 
     Raises LLMError, having written nothing, when the embeddings cannot be made.
     """
     digest = sha256_hex(document.content)
     async with tenant_session(sessions, tenant_id) as session:
-        stored = await latest_version(session, tenant_id, document.slug)
-        if stored is not None and is_same(stored, document, digest):
-            return unchanged(stored)  # no embedding call at all
+        existing = await same_version(session, tenant_id, document, digest)
+        if existing is not None:
+            return unchanged(existing)  # no embedding call at all
 
     # No transaction is open while the embeddings are made (Step 3.5: never hold a
     # connection across a network call).
@@ -173,15 +185,16 @@ async def ingest_policy(
                 )
             )
         )
-        stored = await latest_version(session, tenant_id, document.slug)
-        if stored is not None and is_same(stored, document, digest):
-            return unchanged(stored)
+        existing = await same_version(session, tenant_id, document, digest)
+        if existing is not None:
+            return unchanged(existing)
+        latest = await latest_version(session, tenant_id, document.slug)
         version = PolicyDocument(
             id=uuid.uuid4(),
             tenant_id=tenant_id,
             slug=document.slug,
             title=document.title,
-            version=stored.version + 1 if stored is not None else 1,
+            version=latest.version + 1 if latest is not None else 1,
             effective_from=document.effective_from,
             content_sha256=digest,
         )

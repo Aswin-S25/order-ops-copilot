@@ -115,6 +115,18 @@ def test_a_changed_document_becomes_the_next_version_and_the_old_one_stays(
     ]
 
 
+def test_uploading_an_older_version_again_adds_nothing() -> None:
+    # The dev loader sends v1 and then v2 on every run: v1 must not come back as v3.
+    embedder = FakeEmbedder()
+    first = ingest(DOCUMENT, embedder)
+    ingest(PolicyDocumentIn.model_validate({**BODY, "title": "Gift wrap"}), embedder)
+    again = ingest(DOCUMENT, embedder)
+
+    assert (again.document_id, again.version, again.created) == (first.document_id, 1, False)
+    assert len(embedder.calls) == 2
+    assert scalar(ALPHA, "SELECT count(*) FROM policy_documents") == 2
+
+
 def test_an_embedding_failure_writes_nothing() -> None:
     with pytest.raises(LLMError):
         ingest(DOCUMENT, FakeEmbedder(failing=True))
