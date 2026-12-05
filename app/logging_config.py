@@ -5,7 +5,9 @@ import structlog
 from structlog.types import Processor
 
 
-def configure_logging(*, level: str, json_logs: bool) -> None:
+def configure_logging(*, level: str, json_logs: bool, cache_loggers: bool = True) -> None:
+    """`cache_loggers=False` in tests: a cached logger keeps the processors it was first
+    used with, so a later reconfiguration (another app, `capture_logs`) would not reach it."""
     shared_processors: list[Processor] = [
         structlog.contextvars.merge_contextvars,
         structlog.stdlib.add_log_level,
@@ -18,7 +20,7 @@ def configure_logging(*, level: str, json_logs: bool) -> None:
         processors=[*shared_processors, structlog.stdlib.ProcessorFormatter.wrap_for_formatter],
         logger_factory=structlog.stdlib.LoggerFactory(),
         wrapper_class=structlog.stdlib.BoundLogger,
-        cache_logger_on_first_use=True,
+        cache_logger_on_first_use=cache_loggers,
     )
 
     final_processors: list[Processor] = [structlog.stdlib.ProcessorFormatter.remove_processors_meta]

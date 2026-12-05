@@ -10,7 +10,11 @@ from app.middleware import RequestContextMiddleware
 
 def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or get_settings()
-    configure_logging(level=settings.log_level, json_logs=settings.env != "dev")
+    configure_logging(
+        level=settings.log_level,
+        json_logs=settings.env != "dev",
+        cache_loggers=settings.env != "test",
+    )
 
     app = FastAPI(
         title="Order Ops Copilot",

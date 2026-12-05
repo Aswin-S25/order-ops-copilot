@@ -4,6 +4,7 @@ from datetime import datetime, timedelta
 from enum import StrEnum
 from typing import Any, Protocol
 
+import structlog
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import Select, select
 from sqlalchemy.dialects.postgresql import insert
@@ -126,6 +127,19 @@ class MailerError(Exception):
 
 class Mailer(Protocol):
     async def send(self, email: OutgoingEmail) -> None: ...
+
+
+class LoggingMailer:
+    """The dev mailer: records that an email went out instead of sending it. The address and
+    the content stay out of the log; the key and template are enough to find the row."""
+
+    def __init__(self) -> None:
+        self.logger = structlog.get_logger("services.email")
+
+    async def send(self, email: OutgoingEmail) -> None:
+        self.logger.info(
+            "email_sent", idempotency_key=email.idempotency_key, template=email.template
+        )
 
 
 def retry_delay(attempts: int) -> timedelta:

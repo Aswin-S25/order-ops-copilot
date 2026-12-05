@@ -2,6 +2,7 @@ import json
 import re
 
 import pytest
+import structlog
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from pydantic import BaseModel
@@ -115,3 +116,11 @@ def test_access_log_is_json_with_request_id(capsys: pytest.CaptureFixture[str]) 
     assert completed[-1]["status"] == 200
     assert completed[-1]["path"] == "/_test/ok"
     assert completed[-1]["logger"] == "app.request"
+
+
+@pytest.mark.parametrize(("env", "cached"), [("test", False), ("dev", True), ("prod", True)])
+def test_loggers_are_cached_except_in_tests(env: str, cached: bool) -> None:
+    # A cached logger would not see a later reconfiguration, e.g. structlog's capture_logs.
+    create_app(make_settings(env=env))
+    assert structlog.get_config()["cache_logger_on_first_use"] is cached
+    create_app(make_settings())  # leave the test configuration behind

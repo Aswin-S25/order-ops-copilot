@@ -6,6 +6,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 import pytest
+import structlog
 
 from agent.llm_gateway import LLMError
 from db.load_policies import main as load_policies_main
@@ -114,5 +115,7 @@ def test_an_embedder_answering_with_the_wrong_count_is_a_bad_response() -> None:
 
 @pytest.mark.security
 def test_the_demo_policy_loader_refuses_production_before_connecting() -> None:
+    logging_before = structlog.get_config()
     with pytest.raises(SystemExit, match="ENV=prod"):
         asyncio.run(load_policies_main(make_settings(env="prod")))
+    assert structlog.get_config() == logging_before  # refused before setting up logging

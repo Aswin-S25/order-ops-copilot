@@ -37,10 +37,12 @@ async def load_policies(
 
 
 async def main(settings: Settings) -> None:
-    configure_logging(level=settings.log_level, json_logs=settings.env != "dev")
     if settings.env == "prod":
         # Production policies are uploaded by support staff through POST /admin/policies.
+        # Checked before logging is set up, so the test of this refusal leaves the test
+        # run's logging alone.
         raise SystemExit("Refusing to load demo policies: ENV=prod")
+    configure_logging(level=settings.log_level, json_logs=settings.env != "dev")
     engine = create_engine(settings, application_name="order-ops-load-policies")
     client = create_openai_client(settings)
     try:

@@ -5,6 +5,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 import pytest
+import structlog
 
 from db.models import OrderStatus, UserRole
 from db.seed import TENANTS, main, tenant_rows
@@ -66,5 +67,7 @@ def test_shipment_last_event_at_is_its_latest_event() -> None:
 
 @pytest.mark.security
 def test_refuses_to_seed_production_before_connecting() -> None:
+    logging_before = structlog.get_config()
     with pytest.raises(SystemExit, match="ENV=prod"):
         asyncio.run(main(make_settings(env="prod")))
+    assert structlog.get_config() == logging_before  # refused before setting up logging

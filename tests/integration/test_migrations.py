@@ -45,9 +45,9 @@ def run_as_runtime_role(statement: str) -> Any:
     return asyncio.run(run())
 
 
-# Everything a downgrade must restore: columns, constraints, indexes and the runtime
-# role's privileges. A forgotten GRANT breaks nothing on re-upgrade, so only a
-# before/after comparison can catch it.
+# Everything a downgrade must restore: columns, constraints, indexes, the runtime
+# role's privileges, policies and functions. A forgotten GRANT breaks nothing on
+# re-upgrade, so only a before/after comparison can catch it.
 SNAPSHOT_QUERIES = (
     "SELECT table_name, column_name, data_type, is_nullable, column_default"
     " FROM information_schema.columns WHERE table_schema = 'public'",
@@ -60,6 +60,9 @@ SNAPSHOT_QUERIES = (
     " WHERE relnamespace = 'public'::regnamespace AND relkind = 'r'",
     "SELECT tablename, policyname, roles::text, cmd, qual, with_check FROM pg_policies"
     " WHERE schemaname = 'public'",
+    # Functions with their security, settings, body and who may call them (0006).
+    "SELECT oid::regprocedure::text, prosecdef, proconfig::text, prosrc, proacl::text"
+    " FROM pg_proc WHERE pronamespace = 'public'::regnamespace",
 )
 
 
