@@ -41,6 +41,7 @@ A **tenant** is one marketplace operator. Every user belongs to exactly one tena
 | `refunds:approve` | | ✓ |
 | `email:send` (buyers: only to themselves) | ✓ | ✓ |
 | `policies:manage` | | ✓ |
+| `conversations:use` (conversations: their owner only, staff included; runs: the owner, and support for the whole tenant) | ✓ | ✓ |
 
 Ownership (whether *this* buyer owns *this* order) is checked in the domain services. Scopes answer "may this role use this capability at all?" Ownership answers "may this user touch this particular row?"
 

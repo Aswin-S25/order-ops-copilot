@@ -7,7 +7,7 @@
 - **Auth:** `Authorization: Bearer <JWT>` on every endpoint except `/auth/login`, `/health/*` and the static page.
 - **Errors:** every error uses one envelope: `{"error": {"code": "NOT_FOUND", "message": "...", "request_id": "..."}}`.
 - **Not found vs. forbidden:** a resource the caller may not see returns `404`, never `403`. `403` is reserved for "you may see it but not do this", for example a buyer calling an approve endpoint.
-- **Idempotency:** `POST /conversations/{id}/messages` accepts an `Idempotency-Key` header. A repeated key returns the original run.
+- **Idempotency:** `POST /conversations/{id}/messages` accepts an `Idempotency-Key` header (1–128 visible ASCII characters, no spaces). Keys belong to the user who sends them. A repeated key with the same message in the same conversation returns the original run with `Idempotent-Replayed: true` and queues nothing; the same key with a different message or conversation is `409 IDEMPOTENCY_KEY_REUSED`.
 - **Money:** `{"amount_minor": 499900, "currency": "INR"}`. Amounts are never floats.
 
 ## Endpoints
@@ -22,10 +22,10 @@
 | GET | `/orders/{id}` | same | 2 | Scope `orders:read`. `{id, order_number, buyer_id, seller_name, status, total: Money, placed_at, delivered_at, items: [{sku, name, quantity, unit_price: Money}]}`. Another buyer's order, another tenant's order and an unknown id all return the same `404 NOT_FOUND` "Order not found." |
 | GET | `/orders/{id}/shipments` | same | 3 | Scope `shipments:read`. `{order_id, shipments: [{carrier, tracking_number, status, eta, last_event_at, events: [{occurred_at, status, location, description}]}]}`, shipments and events newest first. An order with no shipment yet returns an empty list; an order the caller may not see is `404 NOT_FOUND` "Order not found." Event `description` is carrier-written, untrusted text |
 | GET | `/orders/{id}/refund-eligibility` | same | 3 | Scope `refunds:eligibility`. `{order_id, eligible, reason, refund_reasons[], refundable_remainder: Money}`. `reason` is `null` when eligible, otherwise one of `CANCELLED`, `NOT_SHIPPED`, `IN_TRANSIT`, `OUTSIDE_RETURN_WINDOW`, `DELIVERY_DATE_UNKNOWN`, `FULLY_REFUNDED`. `refund_reasons` lists what a refund may cite (`not_delivered`, or `damaged`/`wrong_item`/`other` after delivery) and is empty when not eligible. The remainder is the total minus processing and succeeded refunds, never negative. Same `404` rule as the other order endpoints |
-| POST | `/conversations` | any | 4 | |
-| GET | `/conversations/{id}/messages` | owner | 4 | |
-| POST | `/conversations/{id}/messages` | owner | 4 | → `202 {run_id}` (OD-3) |
-| GET | `/runs/{id}` | owner, support | 4 | Status, route, stop reason, usage, cost |
+| POST | `/conversations` | any (`conversations:use`) | 4 | No body. `201 {id, created_at}` |
+| GET | `/conversations/{id}/messages` | owner | 4 | `{conversation_id, messages: [{id, role, content, run_id, created_at}]}`, oldest first; `role` is `user`, `assistant` or `notice`. Support staff are not owners: someone else's conversation, another tenant's and an unknown id are all `404 NOT_FOUND` "Conversation not found." |
+| POST | `/conversations/{id}/messages` | owner | 4 | Body `{content}` (trimmed, 1–4,000 characters; unknown fields are 422). Stores the message and a `queued` run (route `agent` until Phase 5; model, config version and a 2-minute deadline pinned), then queues the job → `202 {run_id}` (OD-3). Optional `Idempotency-Key` (see Conventions). If the queue is down the run is still stored and accepted; the reconciler queues it later (Step 4.6). Same `404` rule as reading the messages |
+| GET | `/runs/{id}` | owner, support | 4 | `{id, conversation_id, status, route, stop_reason, error_code, model, usage: {iterations, tokens_in, tokens_out, cost_usd_micros}, created_at, started_at, finished_at, deadline_at}`. `cost_usd_micros` is `null` once a model with no known price answered. Support sees every run in their tenant; anyone else's or an unknown id is `404 NOT_FOUND` "Run not found." |
 | GET | `/runs/{id}/events` | owner, support | 4 | **SSE**, supports `Last-Event-ID` replay |
 | POST | `/runs/{id}/cancel` | owner, support | 9 | Cooperative cancellation |
 | GET | `/approvals?status=pending` | support | 7 | The inbox |

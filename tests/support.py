@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from alembic import command
 from alembic.config import Config
@@ -45,6 +46,7 @@ from services.refunds import CREATE_REFUND, RefundRequest
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 TEST_DATABASE = "orderops_test"
+TEST_REDIS_DB = 15  # dev uses 0: test jobs never reach a dev worker
 
 
 def make_settings(**overrides: Any) -> Settings:
@@ -62,14 +64,18 @@ def make_settings(**overrides: Any) -> Settings:
 
 
 def integration_settings(**overrides: Any) -> Settings:
-    """Real credentials from .env, but always pointed at the orderops_test database."""
+    """Real credentials from .env, but always pointed at orderops_test and Redis database 15."""
     base = Settings()
     test_db_url = (
         make_url(base.database_url.get_secret_value())
         .set(database=TEST_DATABASE)
         .render_as_string(hide_password=False)
     )
-    return Settings(database_url=test_db_url, env="test", **overrides)
+    test_redis_url = (
+        urlsplit(base.redis_url.get_secret_value())._replace(path=f"/{TEST_REDIS_DB}").geturl()
+    )
+    values = {"database_url": test_db_url, "redis_url": test_redis_url, "env": "test"}
+    return Settings(**(values | overrides))
 
 
 def owner_test_url() -> str:

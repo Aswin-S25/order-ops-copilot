@@ -28,6 +28,7 @@ class Scope(StrEnum):
     REFUNDS_APPROVE = "refunds:approve"
     EMAIL_SEND = "email:send"
     POLICIES_MANAGE = "policies:manage"
+    CONVERSATIONS = "conversations:use"  # chat with the agent and follow its runs
 
 
 # A new scope is granted to nobody until it is added here by name.
@@ -40,6 +41,7 @@ ROLE_SCOPES: dict[UserRole, frozenset[Scope]] = {
             Scope.REFUNDS_ELIGIBILITY,
             Scope.REFUNDS_REQUEST,
             Scope.EMAIL_SEND,
+            Scope.CONVERSATIONS,
         }
     ),
     UserRole.SUPPORT: frozenset(
@@ -52,6 +54,7 @@ ROLE_SCOPES: dict[UserRole, frozenset[Scope]] = {
             Scope.REFUNDS_APPROVE,
             Scope.EMAIL_SEND,
             Scope.POLICIES_MANAGE,
+            Scope.CONVERSATIONS,
         }
     ),
 }

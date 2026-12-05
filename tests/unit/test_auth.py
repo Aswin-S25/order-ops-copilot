@@ -49,6 +49,7 @@ def test_scopes_per_role_match_the_architecture_table() -> None:
         Scope.REFUNDS_ELIGIBILITY,
         Scope.REFUNDS_REQUEST,
         Scope.EMAIL_SEND,
+        Scope.CONVERSATIONS,
     }
     assert ROLE_SCOPES == {
         UserRole.BUYER: everyone,

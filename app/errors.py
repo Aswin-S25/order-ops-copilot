@@ -34,6 +34,13 @@ class InvalidRequestError(AppError):
     code = "VALIDATION_ERROR"
 
 
+class IdempotencyKeyReusedError(AppError):
+    """The Idempotency-Key already belongs to a different request."""
+
+    status_code = 409
+    code = "IDEMPOTENCY_KEY_REUSED"
+
+
 class UpstreamUnavailableError(AppError):
     """A service we depend on gave no usable answer. Its own error text is never passed on."""
 
