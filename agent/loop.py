@@ -1,7 +1,7 @@
 """The agent loop: a model turn, the tools it asks for, their results, until an answer.
 
-The loop only computes. Everything it knows is one JSON-serialisable LoopState, so Step 4.3
-can store it at every step boundary and a run can resume from it after a crash.
+The loop only computes. Everything it knows is one JSON-serialisable LoopState, handed to a
+Ledger at every step boundary, so a run can resume from it after a crash (agent/ledger.py).
 """
 
 import asyncio
@@ -10,7 +10,7 @@ import json
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any, Literal
+from typing import Any, Literal, Protocol
 
 from pydantic import BaseModel
 
@@ -25,23 +25,23 @@ FALLBACK_ANSWER = "Sorry, I couldn't finish that. Please try again, or ask a sup
 
 @dataclass(frozen=True)
 class Limits:
-    max_iterations: int = 8
-    max_tokens: int = 60_000
-    max_cost_usd_micros: int = 50_000
-    max_identical_calls: int = 2
+    max_iterations: int = 8  # model turns that may call tools
+    max_tokens: int = 60_000  # input plus output over the run; the input grows every turn
+    max_cost_usd_micros: int = 50_000  # USD 0.05, against the known part of the cost
+    max_identical_calls: int = 2  # the same tool with the same arguments
 
 
 class LoopState(BaseModel):
-    """Everything the loop knows. Stored as the run's checkpoint (Step 4.3)."""
+    """Everything the loop knows. Stored as the run's checkpoint."""
 
-    input_items: list[dict[str, Any]]
-    pending_calls: list[FunctionCall] = []
+    input_items: list[dict[str, Any]]  # replayed in full on every turn (store=false)
+    pending_calls: list[FunctionCall] = []  # asked for, not answered yet
     iterations: int = 0
     tokens_in: int = 0
     tokens_out: int = 0
     cost_usd_micros: int = 0
     cost_known: bool = True  # False once any turn came from a model with no price
-    call_counts: dict[str, int] = {}
+    call_counts: dict[str, int] = {}  # by fingerprint
     stop_reason: StopReason | None = None
     error_code: str | None = None
     answer: str | None = None
@@ -49,6 +49,54 @@ class LoopState(BaseModel):
     @classmethod
     def start(cls, question: str) -> "LoopState":
         return cls(input_items=[{"role": "user", "content": question}])
+
+
+@dataclass(frozen=True)
+class ModelStep:
+    """One request to the model: the turn it returned, or the error code instead."""
+
+    turn: ModelTurn | None
+    error_code: str | None
+    started_at: datetime
+    finished_at: datetime
+
+
+@dataclass(frozen=True)
+class ToolStep:
+    """One call that ran, and its result."""
+
+    call: FunctionCall
+    side_effect: SideEffect
+    result: ToolResult
+    started_at: datetime
+    finished_at: datetime
+
+
+class Ledger(Protocol):
+    """Where a run's steps and state are kept (agent/ledger.py keeps them in Postgres)."""
+
+    def recorded(self, call_id: str) -> ToolResult | None:
+        """The result of a call that already ran in this run, e.g. before a crash."""
+
+    async def tool_called(self, step: ToolStep) -> None:
+        """Keep a call that ran, before its result is used."""
+
+    async def checkpoint(self, state: LoopState, step: ModelStep | None) -> None:
+        """Keep the state, and the model request that led to it, together. A state with a
+        stop reason ends the run."""
+
+
+class NoLedger:
+    """Keeps nothing: the loop alone, as in tests and evals."""
+
+    def recorded(self, call_id: str) -> ToolResult | None:
+        return None
+
+    async def tool_called(self, step: ToolStep) -> None:
+        pass
+
+    async def checkpoint(self, state: LoopState, step: ModelStep | None) -> None:
+        pass
 
 
 def fingerprint(call: FunctionCall) -> str:
@@ -69,10 +117,11 @@ class AgentLoop:
         self,
         model: Model,
         registry: Registry,
-        context: ToolContext,
+        context: ToolContext,  # the principal's; call_id and now are set for each call
         *,
         deadline: datetime,
         limits: Limits = Limits(),
+        ledger: Ledger | None = None,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
         self.model = model
@@ -80,21 +129,32 @@ class AgentLoop:
         self.context = context
         self.deadline = deadline
         self.limits = limits
+        self.ledger = ledger or NoLedger()
         self.clock = clock
 
     async def run(self, state: LoopState) -> LoopState:
+        """Advance the run until it stops, keeping the state after every step.
+
+        Calls still pending (a resumed run) go first. Every decision is made from the state
+        alone, so a run restored from any checkpoint carries on exactly as it would have.
+        """
         while state.stop_reason is None:
-            await self.answer_pending(state)
+            if state.pending_calls:
+                await self.answer_pending(state)
+                await self.ledger.checkpoint(state, None)
             limit = self.limit_reached(state)
             if limit is not None:
-                await self.finish(state, limit)
+                step = await self.finish(state, limit)
             else:
-                await self.take_turn(state)
+                step = await self.take_turn(state)
+            await self.ledger.checkpoint(state, step)
         return state
 
     def limit_reached(self, state: LoopState) -> StopReason | None:
         if self.clock() >= self.deadline:
             return StopReason.DEADLINE
+        if any(count > self.limits.max_identical_calls for count in state.call_counts.values()):
+            return StopReason.DUPLICATE_CALLS
         if state.iterations >= self.limits.max_iterations:
             return StopReason.MAX_ITERATIONS
         if state.tokens_in + state.tokens_out >= self.limits.max_tokens:
@@ -105,14 +165,20 @@ class AgentLoop:
             return StopReason.COST_BUDGET
         return None
 
-    async def take_turn(self, state: LoopState) -> None:
+    async def take_turn(self, state: LoopState) -> ModelStep:
+        started = self.clock()
         try:
             turn = await self.model.respond(self.request(state, "auto"))
         except LLMError as error:
             self.fail(state, error.code)
-            return
+            return ModelStep(None, error.code, started, self.clock())
         state.iterations += 1
         self.record(state, turn)
+        self.decide(state, turn)
+        return ModelStep(turn, None, started, self.clock())
+
+    def decide(self, state: LoopState, turn: ModelTurn) -> None:
+        """What a turn means: an answer, an error, calls to run, or calls going in circles."""
         if not turn.function_calls:
             if turn.text:
                 state.stop_reason, state.answer = StopReason.FINAL_ANSWER, turn.text
@@ -127,22 +193,19 @@ class AgentLoop:
             for call in turn.function_calls
         ):
             # A model going round in circles: answer the calls without running them, so the
-            # item list stays valid, and ask for a final answer.
+            # item list stays valid. The next limit check ends the run.
             for call in turn.function_calls:
                 self.answer(state, call, not_run("The same call kept repeating."))
-            await self.finish(state, StopReason.DUPLICATE_CALLS)
-            return
-        state.pending_calls = list(turn.function_calls)
+        else:
+            state.pending_calls = list(turn.function_calls)
 
     async def answer_pending(self, state: LoopState) -> None:
         """Run the pending calls: reads side by side, then writes one at a time, in order.
 
         Every function_call gets exactly one function_call_output, in the order asked.
-        After a crash the same calls run again; writes are idempotent per call_id (ADR-0008).
+        A call the ledger already holds is not run again: its recorded result is used.
         """
         calls = state.pending_calls
-        if not calls:
-            return
         reads = [call for call in calls if self.side_effect(call) is SideEffect.READ]
         results = dict(
             zip(
@@ -164,30 +227,39 @@ class AgentLoop:
         return spec.side_effect if spec is not None else SideEffect.READ
 
     async def call(self, call: FunctionCall) -> ToolResult:
-        context = dataclasses.replace(self.context, call_id=call.call_id, now=self.clock())
-        return await self.registry.call(context, call.name, call.arguments)
+        recorded = self.ledger.recorded(call.call_id)
+        if recorded is not None:
+            return recorded  # it ran before a restart: a call never runs twice
+        started = self.clock()
+        context = dataclasses.replace(self.context, call_id=call.call_id, now=started)
+        result = await self.registry.call(context, call.name, call.arguments)
+        step = ToolStep(call, self.side_effect(call), result, started, self.clock())
+        await self.ledger.tool_called(step)
+        return result
 
     def answer(self, state: LoopState, call: FunctionCall, result: ToolResult) -> None:
         state.input_items.append(
             {"type": "function_call_output", "call_id": call.call_id, "output": result.output()}
         )
 
-    async def finish(self, state: LoopState, reason: StopReason) -> None:
+    async def finish(self, state: LoopState, reason: StopReason) -> ModelStep | None:
         """Stop for `reason`, and still answer the user if there is time for one more turn."""
         state.stop_reason = reason
         state.answer = FALLBACK_ANSWER
         if reason is StopReason.DEADLINE:
-            return
+            return None
+        started = self.clock()
         try:
             turn = await self.model.respond(self.request(state, "none"))
         except LLMError as error:
             state.error_code = error.code
-            return
+            return ModelStep(None, error.code, started, self.clock())
         self.record(state, turn)
         for call in turn.function_calls:  # tools were off; if it asked anyway, it ends here
             self.answer(state, call, not_run("The run has ended."))
         if turn.text:
             state.answer = turn.text
+        return ModelStep(turn, None, started, self.clock())
 
     def fail(self, state: LoopState, code: str) -> None:
         state.stop_reason, state.error_code, state.answer = StopReason.ERROR, code, FALLBACK_ANSWER

@@ -3,14 +3,24 @@
 import asyncio
 import json
 import uuid
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
 from pydantic import BaseModel, ConfigDict
 
-from agent.llm_gateway import FunctionCall
-from agent.loop import FALLBACK_ANSWER, AgentLoop, Limits, LoopState, fingerprint
+from agent.llm_gateway import FunctionCall, Model, ModelRequest, ModelTurn
+from agent.loop import (
+    FALLBACK_ANSWER,
+    AgentLoop,
+    Ledger,
+    Limits,
+    LoopState,
+    ModelStep,
+    ToolStep,
+    fingerprint,
+)
 from agent.prompts import INSTRUCTIONS
 from app.auth import AuthContext, Scope
 from db.models import StopReason, UserRole
@@ -21,7 +31,7 @@ from tests.support import (
     reasoning_item,
     response_body,
 )
-from tools.registry import Registry, SideEffect, ToolContext, ToolSpec
+from tools.registry import Registry, SideEffect, ToolContext, ToolResult, ToolSpec
 
 NOW = datetime(2026, 12, 3, 12, tzinfo=UTC)
 BUYER = AuthContext.for_user(uuid.uuid4(), uuid.uuid4(), UserRole.BUYER)
@@ -97,13 +107,64 @@ class Tools:
         )
 
 
+class Clock:
+    """Moved by hand: what the loop sees does not depend on how often it looks."""
+
+    def __init__(self) -> None:
+        self.now = NOW
+
+    def __call__(self) -> datetime:
+        return self.now
+
+
+@dataclass
+class Moving:
+    """A model whose every turn takes `step` on the clock."""
+
+    model: ScriptedModel
+    clock: Clock
+    step: timedelta
+
+    async def respond(self, request: ModelRequest) -> ModelTurn:
+        turn = await self.model.respond(request)
+        self.clock.now += self.step
+        return turn
+
+
+class MemoryLedger:
+    """Keeps what a ledger would, in memory: the steps, and a copy of every checkpoint."""
+
+    def __init__(self, results: dict[str, ToolResult] | None = None) -> None:
+        self.results = dict(results or {})
+        self.events: list[str] = []
+        self.tool_steps: list[ToolStep] = []
+        self.model_steps: list[ModelStep | None] = []  # one per checkpoint
+        self.states: list[LoopState] = []
+        self.kept: list[dict[str, ToolResult]] = []  # the calls already kept, per checkpoint
+
+    def recorded(self, call_id: str) -> ToolResult | None:
+        return self.results.get(call_id)
+
+    async def tool_called(self, step: ToolStep) -> None:
+        self.events.append(f"tool {step.call.call_id}")
+        self.tool_steps.append(step)
+        self.results[step.call.call_id] = step.result
+
+    async def checkpoint(self, state: LoopState, step: ModelStep | None) -> None:
+        self.events.append("state after model" if step else "state after calls")
+        self.model_steps.append(step)
+        self.states.append(state.model_copy(deep=True))
+        self.kept.append(dict(self.results))
+
+
 def agent(
-    model: ScriptedModel,
+    model: Model,
     tools: Tools | None = None,
     *,
     limits: Limits = DEFAULT_LIMITS,
     deadline: datetime = NOW + timedelta(minutes=5),
     clock: Any = lambda: NOW,
+    ledger: Ledger | None = None,
 ) -> AgentLoop:
     unused: Any = None  # the fake tools need no database, model or carrier
     context = ToolContext(BUYER, unused, uuid.uuid4(), "", NOW, unused, unused)
@@ -113,6 +174,7 @@ def agent(
         context,
         deadline=deadline,
         limits=limits,
+        ledger=ledger,
         clock=clock,
     )
 
@@ -202,12 +264,10 @@ def test_each_call_runs_with_its_own_call_id() -> None:
 
 def test_each_call_sees_the_time_it_runs() -> None:
     # Refund eligibility depends on `now`: a call made later in the run must see later.
-    tools = Tools()
-    later = NOW + timedelta(seconds=30)
-    times = iter([NOW, later, later, later])
+    tools, clock = Tools(), Clock()
     model = ScriptedModel(response_body(call("lookup", "x", "c1")), answer())
-    run(agent(model, tools, clock=lambda: next(times)))
-    assert tools.times == [later]
+    run(agent(Moving(model, clock, timedelta(seconds=30)), tools, clock=clock))
+    assert tools.times == [NOW + timedelta(seconds=30)]
 
 
 def test_a_failed_tool_is_a_result_the_model_sees_not_the_end() -> None:
@@ -284,12 +344,14 @@ def test_the_cost_budget_counts_only_known_prices() -> None:
 
 def test_past_the_deadline_there_is_no_further_model_call() -> None:
     model = ScriptedModel(response_body(call("lookup", "x", "c1")))
-    times = iter([NOW, NOW, NOW + timedelta(minutes=10)])
-    state = run(agent(model, deadline=NOW + timedelta(minutes=5), clock=lambda: next(times)))
+    clock, ledger = Clock(), MemoryLedger()
+    slow = Moving(model, clock, timedelta(minutes=10))  # the deadline passes during the turn
+    state = run(agent(slow, deadline=NOW + timedelta(minutes=5), clock=clock, ledger=ledger))
 
     assert (state.stop_reason, state.answer) == (StopReason.DEADLINE, FALLBACK_ANSWER)
     assert len(model.requests) == 1
     assert "c1" in outputs(state)  # the pending call was still answered first
+    assert ledger.model_steps[-1] is None  # the run ended without asking the model
 
 
 def test_the_deadline_is_reached_at_its_exact_moment() -> None:
@@ -332,13 +394,15 @@ def test_a_final_turn_that_calls_a_tool_anyway_is_answered_and_ignored() -> None
 
 
 def test_a_failed_final_turn_keeps_its_reason_and_records_the_error() -> None:
-    model = ScriptedModel(*tool_turns(1), {"broken": True})
-    state = run(agent(model, limits=Limits(max_iterations=1)))
+    model, ledger = ScriptedModel(*tool_turns(1), {"broken": True}), MemoryLedger()
+    state = run(agent(model, limits=Limits(max_iterations=1), ledger=ledger))
     assert (state.stop_reason, state.error_code, state.answer) == (
         StopReason.MAX_ITERATIONS,
         "BAD_RESPONSE",
         FALLBACK_ANSWER,
     )
+    last = ledger.model_steps[-1]
+    assert last is not None and (last.turn, last.error_code) == (None, "BAD_RESPONSE")
 
 
 def test_a_resumed_run_answers_its_pending_calls_before_the_next_turn() -> None:
@@ -388,3 +452,122 @@ def test_a_fingerprint_ignores_spacing_and_key_order(arguments: str) -> None:
 def test_malformed_arguments_still_have_a_fingerprint() -> None:
     broken = FunctionCall(call_id="a", name="lookup", arguments="{not json")
     assert fingerprint(broken) != fingerprint(broken.model_copy(update={"name": "note"}))
+
+
+def test_each_step_is_kept_before_the_run_moves_on() -> None:
+    bodies = [response_body(call("lookup", "a", "r1"), call("note", "b", "w1")), answer("Done.")]
+    ledger = MemoryLedger()
+
+    state = run(agent(ScriptedModel(*bodies), ledger=ledger))
+
+    assert ledger.events == [
+        "state after model",
+        "tool r1",
+        "tool w1",
+        "state after calls",
+        "state after model",
+    ]
+    asked, answered, ended = ledger.states
+    assert ([c.call_id for c in asked.pending_calls], asked.iterations) == (["r1", "w1"], 1)
+    assert (answered.pending_calls, list(outputs(answered))) == ([], ["r1", "w1"])
+    assert ended == state
+    # The model's turns exactly as returned, and each call with what it may change.
+    assert [step.turn.output_items for step in ledger.model_steps if step and step.turn] == [
+        body["output"] for body in bodies
+    ]
+    assert [(step.call.call_id, step.side_effect) for step in ledger.tool_steps] == [
+        ("r1", SideEffect.READ),
+        ("w1", SideEffect.WRITE),
+    ]
+
+
+def test_a_call_already_kept_is_not_run_again() -> None:
+    # The worker died after the call ran and was kept, before the state was: on resume, the
+    # kept result is the answer. A write must not happen twice.
+    tools = Tools()
+    asked = call("note", "x", "w1")
+    saved = LoopState(
+        input_items=[{"role": "user", "content": QUESTION}, asked],
+        pending_calls=[FunctionCall.model_validate(asked)],
+        iterations=1,
+    )
+    kept = ToolResult.success(Value(value="KEPT"))
+    ledger, model = MemoryLedger({"w1": kept}), ScriptedModel(answer("Noted."))
+
+    run(agent(model, tools, ledger=ledger), saved)
+
+    assert (tools.log, ledger.tool_steps) == ([], [])
+    assert model.requests[0].input_items[-1]["output"] == kept.output()
+
+
+RESUMABLE = {
+    "reads, a write, then an answer": (
+        [
+            response_body(
+                reasoning_item(),
+                call("lookup", "a", "r1"),
+                call("note", "b", "w1"),
+                call("lookup", "c", "r2"),
+            ),
+            response_body(call("lookup", "d", "r3")),
+            answer("Done."),
+        ],
+        DEFAULT_LIMITS,
+    ),
+    "a call going round in circles": (
+        [*(response_body(call("lookup", "x", f"c{i}")) for i in range(3)), answer("Again.")],
+        Limits(max_identical_calls=2),
+    ),
+    "too many turns": ([*tool_turns(2), answer("So far.")], Limits(max_iterations=2)),
+}
+
+
+@pytest.mark.parametrize("scenario", RESUMABLE)
+def test_a_run_resumed_from_any_checkpoint_ends_exactly_as_it_would_have(scenario: str) -> None:
+    bodies, limits = RESUMABLE[scenario]
+    whole_model, whole = ScriptedModel(*bodies), MemoryLedger()
+    final = run(agent(whole_model, limits=limits, ledger=whole))
+
+    for index, saved in enumerate(whole.states):
+        asked = sum(step is not None for step in whole.model_steps[: index + 1])
+        model, ledger = ScriptedModel(*bodies[asked:]), MemoryLedger(whole.kept[index])
+
+        resumed = run(agent(model, limits=limits, ledger=ledger), saved.model_copy(deep=True))
+
+        assert resumed == final, f"resumed from checkpoint {index}"
+        # The model was sent exactly what it would have been sent without the restart...
+        assert [r.input_items for r in model.requests] == [
+            r.input_items for r in whole_model.requests[asked:]
+        ]
+        # ...and no call that had been kept ran again.
+        assert {step.call.call_id for step in ledger.tool_steps}.isdisjoint(whole.kept[index])
+
+
+def test_a_failed_model_request_is_kept_with_its_code() -> None:
+    ledger = MemoryLedger()
+    state = run(agent(ScriptedModel({"broken": True}), ledger=ledger))
+    [step] = ledger.model_steps
+    assert step is not None and (step.turn, step.error_code) == (None, "BAD_RESPONSE")
+    assert ledger.states == [state]
+
+
+def test_steps_carry_when_they_started_and_finished() -> None:
+    tools, clock, ledger = Tools(), Clock(), MemoryLedger()
+    second = timedelta(seconds=1)
+
+    async def slow(ctx: ToolContext, args: KeyArgs) -> Value:
+        clock.now += second
+        return Value(value="X")
+
+    tools.lookup = slow  # type: ignore[method-assign]
+    model = ScriptedModel(response_body(call("lookup", "x", "c1")), answer())
+    run(agent(Moving(model, clock, 2 * second), tools, clock=clock, ledger=ledger))
+
+    first, _, last = ledger.model_steps
+    [tool] = ledger.tool_steps
+    assert first is not None and (first.started_at, first.finished_at) == (NOW, NOW + 2 * second)
+    assert (tool.started_at, tool.finished_at) == (NOW + 2 * second, NOW + 3 * second)
+    assert last is not None and (last.started_at, last.finished_at) == (
+        NOW + 3 * second,
+        NOW + 5 * second,
+    )

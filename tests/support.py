@@ -19,6 +19,7 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from agent.llm_gateway import LLMError, ModelRequest, ModelTurn, parse_turn
+from agent.loop import LoopState
 from app.config import MigrationSettings, Settings
 from db.engine import create_engine
 from db.models import (
@@ -145,8 +146,13 @@ class RefundCall:
     expires_at: datetime
 
 
-def run_rows(tenant_slug: str, principal: str, *, finished: bool) -> tuple[uuid.UUID, Rows]:
-    """A conversation and one agent run in it, acting for `principal`."""
+def run_rows(
+    tenant_slug: str, principal: str, *, finished: bool, question: str | None = None
+) -> tuple[uuid.UUID, Rows]:
+    """A conversation and one agent run in it, acting for `principal`.
+
+    With a `question`, the run starts from it, as a stored run would (agent/ledger.py).
+    """
     principal_id = seed_id(tenant_slug, "user", principal)
     conversation_id, run_id = uuid.uuid4(), uuid.uuid4()
     rows: Rows = [
@@ -162,6 +168,9 @@ def run_rows(tenant_slug: str, principal: str, *, finished: bool) -> tuple[uuid.
                 "config_version": "test",
                 "model": "test-model",
                 "deadline_at": datetime.now(UTC) + timedelta(minutes=5),
+                "checkpoint": (
+                    LoopState.start(question).model_dump(mode="json") if question else None
+                ),
             },
         ),
     ]
@@ -303,9 +312,9 @@ def add_refund(
     insert_rows(call.tenant_id, [*rows, (Refund, refund)])
 
 
-def add_run(tenant_slug: str, principal: str) -> uuid.UUID:
+def add_run(tenant_slug: str, principal: str, *, question: str | None = None) -> uuid.UUID:
     """A running agent run acting for `principal`: what a tool call belongs to."""
-    run_id, rows = run_rows(tenant_slug, principal, finished=False)
+    run_id, rows = run_rows(tenant_slug, principal, finished=False, question=question)
     insert_rows(seed_id(tenant_slug), rows)
     return run_id
 
