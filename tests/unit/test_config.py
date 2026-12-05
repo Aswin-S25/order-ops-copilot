@@ -128,3 +128,14 @@ def test_reasoning_effort_is_one_lower_case_word(env: pytest.MonkeyPatch) -> Non
     env.setenv("OPENAI_REASONING_EFFORT", "High; drop")
     with pytest.raises(ValidationError):
         load()
+
+
+def test_carrier_url_defaults_to_the_local_mock(env: pytest.MonkeyPatch) -> None:
+    assert load().carrier_base_url == "http://127.0.0.1:8090"
+
+
+@pytest.mark.parametrize("url", ["127.0.0.1:8090", "file:///etc/passwd", ""])
+def test_carrier_url_must_be_http(env: pytest.MonkeyPatch, url: str) -> None:
+    env.setenv("CARRIER_BASE_URL", url)
+    with pytest.raises(ValidationError):
+        load()

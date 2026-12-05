@@ -14,3 +14,9 @@ The brief puts queues in Phase 9, but Phases 4 to 8 already need durable runs, p
 ## Consequences
 - We learn the queue semantics directly: at-least-once delivery, pending entry lists, idle reclaiming.
 - Duplicate deliveries are expected and handled by the lease and idempotency.
+
+## Implemented (2026-12-05, Step 4.5)
+- `worker/worker.py` and `worker/lease.py`; run with `uv run python -m worker`. One run at a time per worker; concurrency limits and graceful shutdown remain for Phase 9.
+- A job is acknowledged only once its run no longer needs a worker (neither `queued` nor `running`), not merely when this worker finishes with it. A job for a run another worker holds therefore stays pending, and comes back through `XAUTOCLAIM` if that worker dies.
+- The lease is also a write fence: every checkpoint requires `lease_owner` to still be this worker's, besides `checkpoint_seq` and `status` (Step 4.3).
+- The reconciler is Step 4.6.

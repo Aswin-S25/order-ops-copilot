@@ -9,6 +9,7 @@ from typing import Any
 import httpx
 import pytest
 from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from agent.ledger import RunLedger, RunUnavailable, latency_ms
 from agent.loop import FALLBACK_ANSWER, AgentLoop, LoopState, ModelStep, ToolStep
@@ -240,6 +241,67 @@ def test_a_ledger_that_fell_behind_cannot_overwrite_the_run() -> None:
 
     assert steps_of(run_id) == []  # the refused checkpoint took its step with it
     assert run_of(run_id).checkpoint_seq == 1
+
+
+async def hold(sessions: async_sessionmaker[AsyncSession], run_id: uuid.UUID, owner: str) -> None:
+    """Give the running run a live lease, as a worker's claim would."""
+    async with tenant_session(sessions, TENANT) as session:
+        await session.execute(
+            text(
+                "UPDATE agent_runs SET lease_owner = :owner,"
+                " lease_expires_at = now() + interval '1 minute' WHERE id = :run_id"
+            ),
+            {"owner": owner, "run_id": run_id},
+        )
+
+
+@pytest.mark.parametrize("taken_over", [False, True], ids=["still-held", "taken-over"])
+def test_only_the_worker_holding_the_lease_can_write(taken_over: bool) -> None:
+    run_id = add_run(ALPHA, "asha", question=QUESTION)
+
+    async def main() -> None:
+        engine = create_engine(integration_settings())
+        try:
+            sessions = create_session_factory(engine)
+            await hold(sessions, run_id, "w1")
+            opened = await RunLedger.open(sessions, TENANT, run_id, owner="w1")
+            if taken_over:  # w1's lease ran out and another worker claimed the run
+                async with tenant_session(sessions, TENANT) as session:
+                    await session.execute(
+                        text("UPDATE agent_runs SET lease_owner = 'w2' WHERE id = :run_id"),
+                        {"run_id": run_id},
+                    )
+                with pytest.raises(RunUnavailable):
+                    await opened.ledger.checkpoint(opened.state, None)
+            else:
+                await opened.ledger.checkpoint(opened.state, None)
+        finally:
+            await engine.dispose()
+
+    asyncio.run(main())
+
+    run = run_of(run_id)
+    assert (run.checkpoint_seq, run.lease_owner) == ((0, "w2") if taken_over else (1, "w1"))
+
+
+def test_a_run_that_ends_gives_up_its_lease() -> None:
+    run_id = add_run(ALPHA, "asha", question=QUESTION)
+
+    async def main() -> None:
+        engine = create_engine(integration_settings())
+        try:
+            sessions = create_session_factory(engine)
+            await hold(sessions, run_id, "w1")
+            opened = await RunLedger.open(sessions, TENANT, run_id, owner="w1")
+            stopped = opened.state.model_copy(update={"stop_reason": StopReason.FINAL_ANSWER})
+            await opened.ledger.checkpoint(stopped, None)
+        finally:
+            await engine.dispose()
+
+    asyncio.run(main())
+
+    run = run_of(run_id)
+    assert (run.status, run.lease_owner, run.lease_expires_at) == ("completed", None, None)
 
 
 def test_a_run_cancelled_meanwhile_is_not_written_again() -> None:

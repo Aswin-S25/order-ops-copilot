@@ -30,6 +30,8 @@ class Settings(BaseSettings):
     openai_embedding_model: str = Field(default="text-embedding-3-small", min_length=1)
     openai_reasoning_effort: str | None = Field(default="low", pattern="^[a-z]+$")
 
+    carrier_base_url: str = Field(default="http://127.0.0.1:8090", pattern="^https?://")
+
     jwt_secret: SecretStr = Field(min_length=32)
     access_token_ttl_seconds: int = Field(default=900, ge=60, le=3600)
 

@@ -2,8 +2,9 @@
 state as the run's checkpoint, so a run restored after a crash continues where it stopped.
 
 Each write is one tenant-scoped transaction. A checkpoint only applies on top of the one this
-ledger last wrote (checkpoint_seq), so a ledger that fell behind, because another worker took
-the run over, is refused instead of overwriting newer state.
+ledger last wrote (checkpoint_seq), and only while this ledger's worker still holds the run's
+lease, so a ledger that fell behind, because another worker took the run over, is refused
+instead of overwriting newer state.
 """
 
 import json
@@ -43,6 +44,9 @@ class OpenRun:
     ledger: "RunLedger"
     state: LoopState  # the last checkpoint
     deadline: datetime
+    principal_user_id: uuid.UUID  # who the run acts for
+    model: str  # pinned when the run was created
+    config_version: str
 
 
 def latency_ms(started: datetime, finished: datetime) -> int:
@@ -66,6 +70,7 @@ class RunLedger:
         *,
         next_seq: int,
         results: dict[str, ToolResult],
+        owner: str | None,
     ) -> None:
         self.sessions = sessions
         self.tenant_id = run.tenant_id
@@ -74,10 +79,16 @@ class RunLedger:
         self.checkpoint_seq = run.checkpoint_seq
         self.next_seq = next_seq
         self.results = results  # by call_id: the calls that ran before this ledger was opened
+        self.owner = owner  # the worker holding the lease; None for a run with no lease
 
     @classmethod
     async def open(
-        cls, sessions: async_sessionmaker[AsyncSession], tenant_id: uuid.UUID, run_id: uuid.UUID
+        cls,
+        sessions: async_sessionmaker[AsyncSession],
+        tenant_id: uuid.UUID,
+        run_id: uuid.UUID,
+        *,
+        owner: str | None = None,
     ) -> OpenRun:
         """Load a running run: its last checkpoint and the calls it already made."""
         async with tenant_session(sessions, tenant_id) as session:
@@ -99,8 +110,15 @@ class RunLedger:
             if call_id is not None and result is not None
         }
         next_seq = max((seq for seq, _, _ in steps), default=0) + 1
-        ledger = cls(sessions, run, next_seq=next_seq, results=results)
-        return OpenRun(ledger, LoopState.model_validate(run.checkpoint), run.deadline_at)
+        ledger = cls(sessions, run, next_seq=next_seq, results=results, owner=owner)
+        return OpenRun(
+            ledger,
+            LoopState.model_validate(run.checkpoint),
+            run.deadline_at,
+            run.principal_user_id,
+            run.model,
+            run.config_version,
+        )
 
     def take_seq(self) -> int:
         seq, self.next_seq = self.next_seq, self.next_seq + 1
@@ -150,6 +168,8 @@ class RunLedger:
                 "stop_reason": state.stop_reason,
                 "error_code": state.error_code,
                 "finished_at": func.now(),
+                "lease_owner": None,  # nobody needs to run it any more
+                "lease_expires_at": None,
             }
         async with tenant_session(self.sessions, self.tenant_id) as session:
             if step is not None:
@@ -161,6 +181,7 @@ class RunLedger:
                     AgentRun.id == self.run_id,
                     AgentRun.checkpoint_seq == self.checkpoint_seq,
                     AgentRun.status == RunStatus.RUNNING,
+                    AgentRun.lease_owner.is_not_distinct_from(self.owner),
                 )
                 .values(values)
                 .returning(AgentRun.checkpoint_seq)
@@ -199,3 +220,49 @@ class RunLedger:
             started_at=step.started_at,
             finished_at=step.finished_at,
         )
+
+
+async def fail_run(
+    sessions: async_sessionmaker[AsyncSession],
+    tenant_id: uuid.UUID,
+    run_id: uuid.UUID,
+    *,
+    owner: str | None,
+    code: str,
+) -> bool:
+    """End a run the loop cannot carry on with, e.g. one that broke the worker.
+
+    Only while `owner` still holds the run. The user gets the fallback answer.
+    """
+    async with tenant_session(sessions, tenant_id) as session:
+        conversation_id = await session.scalar(
+            update(AgentRun)
+            .where(
+                AgentRun.tenant_id == tenant_id,
+                AgentRun.id == run_id,
+                AgentRun.status == RunStatus.RUNNING,
+                AgentRun.lease_owner.is_not_distinct_from(owner),
+            )
+            .values(
+                status=RunStatus.FAILED,
+                stop_reason=StopReason.ERROR,
+                error_code=code,
+                finished_at=func.now(),
+                updated_at=func.now(),
+                lease_owner=None,
+                lease_expires_at=None,
+            )
+            .returning(AgentRun.conversation_id)
+        )
+        if conversation_id is None:
+            return False
+        session.add(
+            Message(
+                tenant_id=tenant_id,
+                conversation_id=conversation_id,
+                role=MessageRole.ASSISTANT,
+                content=FALLBACK_ANSWER,
+                run_id=run_id,
+            )
+        )
+    return True
