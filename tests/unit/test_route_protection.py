@@ -80,6 +80,7 @@ ROUTE_SCOPES = {
     ("GET", "/conversations/{conversation_id}/messages"): Scope.CONVERSATIONS,
     ("POST", "/conversations/{conversation_id}/messages"): Scope.CONVERSATIONS,
     ("GET", "/runs/{run_id}"): Scope.CONVERSATIONS,
+    ("GET", "/runs/{run_id}/events"): Scope.CONVERSATIONS,
 }
 TOKEN_ONLY = {("GET", "/auth/me")}  # who you are: any valid token may ask
 SCOPED = sorted(ROUTE_SCOPES.items())

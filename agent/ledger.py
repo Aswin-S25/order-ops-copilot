@@ -16,7 +16,7 @@ from typing import Any
 from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from agent.loop import FALLBACK_ANSWER, LoopState, ModelStep, ToolStep
+from agent.loop import FALLBACK_ANSWER, LoopState, ModelStep, ToolStep, latency_ms
 from db.models import (
     AgentRun,
     AgentStep,
@@ -47,10 +47,6 @@ class OpenRun:
     principal_user_id: uuid.UUID  # who the run acts for
     model: str  # pinned when the run was created
     config_version: str
-
-
-def latency_ms(started: datetime, finished: datetime) -> int:
-    return round((finished - started).total_seconds() * 1000)
 
 
 def stored_args(arguments: str) -> dict[str, Any]:

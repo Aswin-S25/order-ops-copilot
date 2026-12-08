@@ -157,6 +157,19 @@ class MemoryLedger:
         self.kept.append(dict(self.results))
 
 
+class MemoryEvents:
+    """Keeps what was announced, in order, as (event, data)."""
+
+    def __init__(self) -> None:
+        self.published: list[tuple[str, dict[str, Any]]] = []
+
+    async def publish(self, event: str, **data: Any) -> None:
+        self.published.append((event, data))
+
+    def names(self) -> list[str]:
+        return [event for event, _ in self.published]
+
+
 def agent(
     model: Model,
     tools: Tools | None = None,
@@ -165,6 +178,7 @@ def agent(
     deadline: datetime = NOW + timedelta(minutes=5),
     clock: Any = lambda: NOW,
     ledger: Ledger | None = None,
+    events: MemoryEvents | None = None,
 ) -> AgentLoop:
     unused: Any = None  # the fake tools need no database, model or carrier
     context = ToolContext(BUYER, unused, uuid.uuid4(), "", NOW, unused, unused)
@@ -175,6 +189,7 @@ def agent(
         deadline=deadline,
         limits=limits,
         ledger=ledger,
+        events=events,
         clock=clock,
     )
 
@@ -571,3 +586,77 @@ def test_steps_carry_when_they_started_and_finished() -> None:
         NOW + 3 * second,
         NOW + 5 * second,
     )
+
+
+def test_each_model_request_and_each_call_is_announced_as_it_happens() -> None:
+    events = MemoryEvents()
+    model = ScriptedModel(
+        response_body(call("lookup", "a", "c1"), call("note", "b", "c2"), input_tokens=300),
+        answer(output_tokens=40),
+    )
+    run(agent(model, events=events))
+
+    assert events.names() == [
+        "llm.started",
+        "llm.completed",
+        "tool.started",  # the read
+        "tool.completed",
+        "tool.started",  # then the write
+        "tool.completed",
+        "llm.started",
+        "llm.completed",
+    ]
+    first, last = events.published[1][1], events.published[-1][1]
+    assert (first["ok"], first["error_code"], first["input_tokens"]) == (True, None, 300)
+    assert (last["ok"], last["output_tokens"]) == (True, 40)
+    assert first["latency_ms"] >= 0
+    lookup = events.published[3][1]
+    # What ran and how it went: never the arguments or the result.
+    assert set(lookup) == {"call_id", "tool", "ok", "error_code", "latency_ms"}
+    assert (lookup["call_id"], lookup["tool"], lookup["ok"]) == ("c1", "lookup", True)
+
+
+def test_a_failed_request_and_a_failed_call_are_announced_with_their_codes() -> None:
+    events = MemoryEvents()
+    model = ScriptedModel(
+        response_body(call("x" * 100, "a", "c1")),  # a made-up name
+        {"broken": True},  # the next request fails
+    )
+    run(agent(model, events=events))
+
+    tool = dict(events.published)["tool.completed"]
+    assert (tool["ok"], tool["error_code"], tool["tool"]) == (False, "UNKNOWN_TOOL", "x" * 64)
+    failed = events.published[-1]
+    assert failed == (
+        "llm.completed",
+        {
+            "ok": False,
+            "error_code": "BAD_RESPONSE",
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "latency_ms": 0,
+        },
+    )
+
+
+def test_the_forced_final_answer_is_announced_too_but_not_past_the_deadline() -> None:
+    events = MemoryEvents()
+    run(
+        agent(
+            ScriptedModel(*tool_turns(2), answer()), limits=Limits(max_iterations=2), events=events
+        )
+    )
+    assert events.names()[-2:] == ["llm.started", "llm.completed"]  # the turn with tools off
+
+    late = MemoryEvents()
+    run(agent(ScriptedModel(), deadline=NOW, events=late))
+    assert late.names() == []  # no request was made, so none is announced
+
+
+def test_a_call_kept_before_a_restart_is_not_announced_again() -> None:
+    events = MemoryEvents()
+    kept = {"c1": ToolResult.success(Value(value="lookup:a"))}
+    state = LoopState.start(QUESTION)
+    state.pending_calls = [FunctionCall(call_id="c1", name="lookup", arguments='{"key": "a"}')]
+    run(agent(ScriptedModel(answer()), ledger=MemoryLedger(kept), events=events), state)
+    assert events.names() == ["llm.started", "llm.completed"]  # c1 did not run again

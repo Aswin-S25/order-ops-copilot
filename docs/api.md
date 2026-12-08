@@ -39,22 +39,28 @@
 
 ## SSE events
 
-The stream is `GET /runs/{id}/events`. Each event's `id` is its Redis Stream entry id, which is what makes `Last-Event-ID` resumption work.
+The stream is `GET /runs/{id}/events` (since Step 4.7): owner or support (`conversations:use`), anyone else's run or an unknown id is the same `404 NOT_FOUND` "Run not found." Read it with `fetch()` and the `Authorization` header, not `EventSource`, which cannot send one (OD-4). Responses are `text/event-stream` with `Cache-Control: no-store`.
+
+Each event's `id` is its Redis Stream entry id (`<ms>-<seq>`). Send the last one seen as `Last-Event-ID` (anything else is `422`) to get only what came after; without it the stream starts from the run's first event.
 
 ```
 id: 1732190000000-0
 event: tool.completed
-data: {"run_id":"...","seq":4,"tool":"get_shipment","ok":true,"latency_ms":212}
+data: {"run_id":"...","call_id":"call_abc","tool":"get_order","ok":true,"error_code":null,"latency_ms":212}
 ```
 
-| Event | When |
-|---|---|
-| `run.started` | The worker claimed the run. This is what time to first event measures. |
-| `route.selected` | `fast` or `agent` |
-| `llm.started` / `llm.completed` | Around each model call (with usage) |
-| `tool.started` / `tool.completed` | Around each tool call (args are redacted where sensitive) |
-| `approval.required` | The run is paused (includes `approval_id`) |
-| `approval.resolved` | Approved, rejected or expired |
-| `message.delta` | Streamed final-answer text |
-| `run.completed` | Includes `stop_reason` and usage |
-| `run.failed` | Includes an error code |
+| Event | When | `data` (always with `run_id`) |
+|---|---|---|
+| `run.started` | A worker claimed the run (again after a crash). This is what time to first event measures. | — |
+| `llm.started` / `llm.completed` | Around each model request, the forced final one too | `ok`, `error_code`, `input_tokens`, `output_tokens`, `latency_ms` |
+| `tool.started` / `tool.completed` | Around each call that runs (a call kept before a restart does not run again, and is not announced) | `call_id`, `tool`; then `ok`, `error_code`, `latency_ms` |
+| `run.completed` | The run ended: an answer, a limit, or cancelled | `status`, `stop_reason` |
+| `run.failed` | The run failed | `status`, `stop_reason` (`error`), `error_code` |
+| `route.selected` | Phase 5 | `fast` or `agent` |
+| `approval.required` / `approval.resolved` | Phase 7 | |
+| `message.delta` | Later: streamed answer text | |
+
+- **Progress, not content.** No event carries a tool's arguments or result, or the answer: support may follow a run but not read the conversation. The answer is read from `GET /conversations/{id}/messages` after the last event.
+- **Every stream ends with the run's stop reason.** The stream ends after `run.completed` or `run.failed`. If those were lost (Redis down when published, or flushed), the server sends the same event made from the run's row, without an `id`, once the run has ended.
+- **Hints, not the record.** Events are published best effort and at least once: a worker that dies mid-request leaves an `llm.started` with no `llm.completed`, and the worker that resumes the run starts again with `run.started`. Postgres (the run and its steps) is the record.
+- Between events the server sends a `: keep-alive` comment after each idle 2 s. A stream lasts at most 10 minutes; reconnect with `Last-Event-ID`. A run's events are kept 24 hours and trimmed to about the last 1,000.

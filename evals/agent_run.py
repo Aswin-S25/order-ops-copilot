@@ -5,7 +5,8 @@ workers run it with the real model and the real tools; the carrier is an in-proc
 that knows no parcels, so the stored tracking is used. The first worker "dies" while its
 second model request is in flight; the second worker waits for that lease to run out, claims
 the run and finishes it from the last checkpoint, so OpenAI is sent the model's own items
-back as the database kept them.
+back as the database kept them. The run's event stream is printed too: both workers'
+events, ending with the stop reason.
 
 The job is handed to the workers directly, not through the Redis stream, so jobs already
 queued in the dev stream are left alone. Uses OPENAI_API_KEY, OPENAI_MODEL and
@@ -33,6 +34,7 @@ from agent.llm_gateway import (
 from agent.loop import LoopState
 from app.auth import AuthContext
 from app.config import Settings, get_settings
+from app.events import stream_key
 from app.logging_config import configure_logging
 from app.redis_client import create_redis
 from db.engine import create_engine
@@ -155,6 +157,7 @@ async def main(settings: Settings) -> None:
                     select(AgentStep).where(AgentStep.run_id == run_id).order_by(AgentStep.seq)
                 )
             ).all()
+        events = await redis.xrange(stream_key(run_id))
     finally:
         await carrier.aclose()
         await client.close()
@@ -179,6 +182,7 @@ async def main(settings: Settings) -> None:
         "agent_steps",
         steps=[f"{step.seq} {step.tool_name or step.kind} {step.status}" for step in steps],
     )
+    logger.info("agent_events", events=[fields[b"event"].decode() for _, fields in events])
     logger.info("agent_answer", answer=state.answer)
 
 

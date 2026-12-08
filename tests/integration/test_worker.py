@@ -19,6 +19,7 @@ from agent.ledger import fail_run
 from agent.llm_gateway import ModelRequest, ModelTurn
 from agent.loop import FALLBACK_ANSWER
 from app.auth import AuthContext
+from app.events import stream_key
 from app.redis_client import create_redis
 from db.engine import create_engine
 from db.models import UserRole
@@ -38,7 +39,7 @@ from tests.support import (
     seed_test_database,
 )
 from worker import lease
-from worker.worker import GROUP, Timing, Worker
+from worker.worker import GROUP, Job, Timing, Worker
 
 pytestmark = pytest.mark.integration
 
@@ -117,6 +118,10 @@ class World:
             "SELECT content FROM messages WHERE run_id = :id AND role = 'assistant'", id=run_id
         )
         return [row.content for row in rows]
+
+    async def events(self, run_id: uuid.UUID) -> list[tuple[str, dict[str, Any]]]:
+        entries = await self.redis.xrange(stream_key(run_id))
+        return [(f[b"event"].decode(), json.loads(f[b"data"])) for _, f in entries]
 
     async def pending(self) -> int:
         return int((await self.redis.xpending(RUNS_STREAM, GROUP))["pending"])
@@ -219,6 +224,9 @@ def test_a_queued_run_is_claimed_run_to_its_end_and_acknowledged() -> None:
             (4, "llm_call", None, "succeeded"),
         ]
         assert (await w.answers(run_id)) == ["It was delivered, and I've emailed you."]
+        names = [name for name, _ in await w.events(run_id)]
+        assert (names[0], names[-1]) == ("run.started", "run.completed")
+        assert names.count("tool.completed") == 2
 
     play(scenario)
 
@@ -363,6 +371,10 @@ def test_a_run_that_must_not_go_on_fails_with_its_reason(change: str, code: str)
         assert (run.lease_owner, run.lease_expires_at) == (None, None)
         assert (await w.answers(run_id)) == [FALLBACK_ANSWER]
         assert await w.pending() == 0
+        assert (await w.events(run_id))[-1] == (
+            "run.failed",
+            {"run_id": str(run_id), "status": "failed", "stop_reason": "error", "error_code": code},
+        )
 
     play(scenario)
 
@@ -382,6 +394,8 @@ def test_a_run_that_breaks_the_worker_fails_instead_of_coming_back() -> None:
         assert (run.status, run.error_code, run.lease_owner) == ("failed", "WORKER_ERROR", None)
         assert (await w.answers(run_id)) == [FALLBACK_ANSWER]
         assert await w.pending() == 0  # not handed to the next worker to break it again
+        last_event, data = (await w.events(run_id))[-1]
+        assert (last_event, data["error_code"]) == ("run.failed", "WORKER_ERROR")
         [broke] = [log for log in logs if log["event"] == "run_broke_the_worker"]
         assert "Delivered" not in json.dumps(broke, default=str)  # the type, not the content
 
@@ -407,6 +421,7 @@ def test_a_worker_that_lost_its_lease_stops() -> None:
         assert (await w.steps(run_id)) == []
         run = await w.run_row(run_id)
         assert (run.status, run.lease_owner) == ("running", "usurper")
+        assert [name for name, _ in await w.events(run_id)] == ["run.started", "llm.started"]
         assert await w.pending() == 1  # the run still needs a worker
 
     play(scenario)
@@ -538,5 +553,36 @@ def test_only_the_lease_holder_can_fail_a_running_run() -> None:
         run = await w.run_row(run_id)
         assert (run.status, run.error_code) == ("completed", None)
         assert await w.answers(run_id) == []
+
+    play(scenario)
+
+
+def test_a_run_that_fails_in_the_loop_ends_its_stream_with_the_code() -> None:
+    model = ScriptedModel({"broken": True})
+
+    async def scenario(w: World) -> None:
+        run_id = await w.post()
+        worker = w.worker("w1", always(model))
+        await worker.setup()
+        await worker.poll()
+
+        last_event, data = (await w.events(run_id))[-1]
+        assert (last_event, data["status"], data["error_code"]) == (
+            "run.failed",
+            "failed",
+            "BAD_RESPONSE",
+        )
+
+    play(scenario)
+
+
+def test_a_worker_that_no_longer_holds_the_run_announces_no_ending() -> None:
+    async def scenario(w: World) -> None:
+        run_id = await w.post()
+        assert await lease.claim(w.sessions, ALPHA, run_id, "w2", timedelta(minutes=5))
+        await w.worker("w1", always(ScriptedModel())).fail(Job(ALPHA, run_id), "WORKER_ERROR")
+
+        assert await w.events(run_id) == []  # w2's run goes on: nothing has ended
+        assert (await w.run_row(run_id)).status == "running"
 
     play(scenario)

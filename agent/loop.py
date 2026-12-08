@@ -2,6 +2,7 @@
 
 The loop only computes. Everything it knows is one JSON-serialisable LoopState, handed to a
 Ledger at every step boundary, so a run can resume from it after a crash (agent/ledger.py).
+Its progress is announced to an Events sink as it happens (app/events.py).
 """
 
 import asyncio
@@ -86,6 +87,17 @@ class Ledger(Protocol):
         stop reason ends the run."""
 
 
+class Events(Protocol):
+    """Where a run's progress is announced as it happens: hints for a live view, not a record."""
+
+    async def publish(self, event: str, **data: Any) -> None: ...
+
+
+class NoEvents:
+    async def publish(self, event: str, **data: Any) -> None:
+        pass
+
+
 class NoLedger:
     """Keeps nothing: the loop alone, as in tests and evals."""
 
@@ -108,6 +120,10 @@ def fingerprint(call: FunctionCall) -> str:
     return sha256_hex(canonical_json([call.name, arguments]))
 
 
+def latency_ms(started: datetime, finished: datetime) -> int:
+    return round((finished - started).total_seconds() * 1000)
+
+
 def not_run(reason: str) -> ToolResult:
     return ToolResult.failure("NOT_RUN", reason, retryable=False)
 
@@ -122,6 +138,7 @@ class AgentLoop:
         deadline: datetime,
         limits: Limits = Limits(),
         ledger: Ledger | None = None,
+        events: Events | None = None,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
         self.model = model
@@ -130,6 +147,7 @@ class AgentLoop:
         self.deadline = deadline
         self.limits = limits
         self.ledger = ledger or NoLedger()
+        self.events = events or NoEvents()
         self.clock = clock
 
     async def run(self, state: LoopState) -> LoopState:
@@ -166,16 +184,29 @@ class AgentLoop:
         return None
 
     async def take_turn(self, state: LoopState) -> ModelStep:
+        await self.events.publish("llm.started")
         started = self.clock()
         try:
             turn = await self.model.respond(self.request(state, "auto"))
         except LLMError as error:
             self.fail(state, error.code)
-            return ModelStep(None, error.code, started, self.clock())
+            return await self.announce(ModelStep(None, error.code, started, self.clock()))
         state.iterations += 1
         self.record(state, turn)
         self.decide(state, turn)
-        return ModelStep(turn, None, started, self.clock())
+        return await self.announce(ModelStep(turn, None, started, self.clock()))
+
+    async def announce(self, step: ModelStep) -> ModelStep:
+        turn = step.turn
+        await self.events.publish(
+            "llm.completed",
+            ok=turn is not None,
+            error_code=step.error_code,
+            input_tokens=turn.usage.input_tokens if turn is not None else 0,
+            output_tokens=turn.usage.output_tokens if turn is not None else 0,
+            latency_ms=latency_ms(step.started_at, step.finished_at),
+        )
+        return step
 
     def decide(self, state: LoopState, turn: ModelTurn) -> None:
         """What a turn means: an answer, an error, calls to run, or calls going in circles."""
@@ -230,11 +261,22 @@ class AgentLoop:
         recorded = self.ledger.recorded(call.call_id)
         if recorded is not None:
             return recorded  # it ran before a restart: a call never runs twice
+        tool = call.name[:64]  # a made-up name may be longer than any real one
+        await self.events.publish("tool.started", call_id=call.call_id, tool=tool)
         started = self.clock()
         context = dataclasses.replace(self.context, call_id=call.call_id, now=started)
         result = await self.registry.call(context, call.name, call.arguments)
         step = ToolStep(call, self.side_effect(call), result, started, self.clock())
         await self.ledger.tool_called(step)
+        # What ran and how it went; never the arguments or the result, which can be personal.
+        await self.events.publish(
+            "tool.completed",
+            call_id=call.call_id,
+            tool=tool,
+            ok=result.ok,
+            error_code=result.error["code"] if result.error else None,
+            latency_ms=latency_ms(step.started_at, step.finished_at),
+        )
         return result
 
     def answer(self, state: LoopState, call: FunctionCall, result: ToolResult) -> None:
@@ -248,18 +290,19 @@ class AgentLoop:
         state.answer = FALLBACK_ANSWER
         if reason is StopReason.DEADLINE:
             return None
+        await self.events.publish("llm.started")
         started = self.clock()
         try:
             turn = await self.model.respond(self.request(state, "none"))
         except LLMError as error:
             state.error_code = error.code
-            return ModelStep(None, error.code, started, self.clock())
+            return await self.announce(ModelStep(None, error.code, started, self.clock()))
         self.record(state, turn)
         for call in turn.function_calls:  # tools were off; if it asked anyway, it ends here
             self.answer(state, call, not_run("The run has ended."))
         if turn.text:
             state.answer = turn.text
-        return ModelStep(turn, None, started, self.clock())
+        return await self.announce(ModelStep(turn, None, started, self.clock()))
 
     def fail(self, state: LoopState, code: str) -> None:
         state.stop_reason, state.error_code, state.answer = StopReason.ERROR, code, FALLBACK_ANSWER

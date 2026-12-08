@@ -18,12 +18,13 @@ from redis.exceptions import ResponseError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from agent.ledger import RunLedger, RunUnavailable, fail_run
+from agent.ledger import ENDS_AS, RunLedger, RunUnavailable, fail_run
 from agent.llm_gateway import Embedder, Model
 from agent.loop import AgentLoop
 from agent.prompts import CONFIG_VERSION
 from app.auth import AuthContext
-from db.models import User
+from app.events import RunEvents, ending
+from db.models import RunStatus, StopReason, User
 from db.session import tenant_session
 from services.carrier import CarrierClient
 from services.runs import RUNS_STREAM
@@ -140,9 +141,7 @@ class Worker:
                 # end it rather than let it be reclaimed for ever. Only the type is logged,
                 # since the message can carry the run's content.
                 log.error("run_broke_the_worker", error=type(error).__name__)
-                await fail_run(
-                    self.sessions, job.tenant_id, job.run_id, owner=self.name, code="WORKER_ERROR"
-                )
+                await self.fail(job, "WORKER_ERROR")
         # Acknowledged only once no worker needs to run it: finished, failed or cancelled.
         # A run another worker holds stays pending, so it is reclaimed if that worker dies.
         if not await lease.needs_a_worker(self.sessions, job.tenant_id, job.run_id):
@@ -169,6 +168,8 @@ class Worker:
             task.result()  # raises what the run raised
 
     async def execute(self, job: Job) -> None:
+        events = RunEvents(self.redis, job.run_id)
+        await events.publish("run.started")  # what time to first event measures
         try:
             opened = await RunLedger.open(self.sessions, job.tenant_id, job.run_id, owner=self.name)
         except RunUnavailable:
@@ -196,6 +197,7 @@ class Worker:
             context,
             deadline=opened.deadline,
             ledger=opened.ledger,
+            events=events,
         )
         try:
             state = await loop.run(opened.state)
@@ -203,7 +205,13 @@ class Worker:
             logger.info("run_moved_on", run_id=str(job.run_id))  # cancelled, or taken over
             return
         logger.info("run_finished", run_id=str(job.run_id), stop_reason=state.stop_reason)
+        if state.stop_reason is not None:  # always, once run() returns
+            status = ENDS_AS.get(state.stop_reason, RunStatus.COMPLETED)
+            event, data = ending(job.run_id, status, state.stop_reason, state.error_code)
+            await events.publish(event, **data)
 
     async def fail(self, job: Job, code: str) -> None:
-        await fail_run(self.sessions, job.tenant_id, job.run_id, owner=self.name, code=code)
+        if await fail_run(self.sessions, job.tenant_id, job.run_id, owner=self.name, code=code):
+            event, data = ending(job.run_id, RunStatus.FAILED, StopReason.ERROR, code)
+            await RunEvents(self.redis, job.run_id).publish(event, **data)
         logger.warning("run_failed", run_id=str(job.run_id), error_code=code)
