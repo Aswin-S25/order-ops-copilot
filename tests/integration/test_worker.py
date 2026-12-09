@@ -427,6 +427,31 @@ def test_a_worker_that_lost_its_lease_stops() -> None:
     play(scenario)
 
 
+@pytest.mark.security
+def test_a_job_naming_another_tenant_cannot_run_the_run() -> None:
+    # The job's tenant_id sets the worker's RLS context. A forged job pairing alpha's run with
+    # beta's id finds no such run in beta: nothing runs, and the job is dropped.
+    model = ScriptedModel(ANSWERS)
+
+    async def scenario(w: World) -> None:
+        run_id = await w.post()  # alpha's run, queued
+        await w.redis.delete(RUNS_STREAM)  # only the forged job is left
+        beta = seed_id("beta-bazaar")
+        await w.redis.xadd(RUNS_STREAM, {"tenant_id": str(beta), "run_id": str(run_id)})
+        worker = w.worker("w1", always(model))
+        await worker.setup()
+        assert await worker.poll() == 1
+
+        assert model.requests == []
+        run = await w.run_row(run_id)
+        assert (run.status, run.lease_owner, run.started_at) == ("queued", None, None)
+        assert await w.steps(run_id) == []
+        assert await w.events(run_id) == []
+        assert await w.pending() == 0  # dropped; alpha's real job, if any, runs it
+
+    play(scenario)
+
+
 def test_a_malformed_job_is_dropped() -> None:
     async def scenario(w: World) -> None:
         await w.redis.xadd(RUNS_STREAM, {"run_id": "not-a-uuid"})
