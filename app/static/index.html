@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Order Ops Copilot</title>
+  <link rel="stylesheet" href="/app.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <header>
+    <h1>Order Ops Copilot</h1>
+    <span id="who"></span>
+    <button id="logout" type="button" hidden>Log out</button>
+  </header>
+
+  <main>
+    <section id="login">
+      <h2>Log in</h2>
+      <!-- method="post": if the script never loaded, a submit must not put the password in a
+           URL. The page's Content-Security-Policy (form-action 'none') blocks it anyway. -->
+      <form id="login-form" method="post">
+        <label>Marketplace
+          <input name="tenant_slug" value="alpha-market" required autocomplete="organization">
+        </label>
+        <label>Email
+          <input name="email" type="email" value="asha@example.com" required autocomplete="username">
+        </label>
+        <label>Password
+          <input name="password" type="password" required autocomplete="current-password">
+        </label>
+        <button type="submit">Log in</button>
+      </form>
+    </section>
+
+    <section id="chat" hidden>
+      <h2>Chat</h2>
+      <ol id="messages"></ol>
+      <form id="ask-form" method="post">
+        <textarea name="content" maxlength="4000" rows="3" required
+                  placeholder="Where is my order ORD-1001, and can I still return it?"></textarea>
+        <button type="submit">Send</button>
+      </form>
+    </section>
+
+    <section id="timeline" hidden>
+      <h2>Run</h2>
+      <p id="ttfe"></p>
+      <ol id="events"></ol>
+    </section>
+
+    <p id="error" role="alert"></p>
+  </main>
+</body>
+</html>

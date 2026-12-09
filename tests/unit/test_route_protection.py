@@ -27,6 +27,10 @@ PUBLIC = {
     ("GET", "/docs"),
     ("GET", "/docs/oauth2-redirect"),
     ("GET", "/redoc"),
+    # The demo page and its two files: they hold no data (ADR-0013).
+    ("GET", "/"),
+    ("GET", "/app.js"),
+    ("GET", "/app.css"),
 }
 
 SETTINGS = make_settings()

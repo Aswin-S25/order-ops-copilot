@@ -116,7 +116,7 @@ This refines the brief's repository layout. **One addition is justified:** a `se
 | Tool registry / executor | `tools/registry.py` + `tools/*.py` | `ToolSpec`, schema generation, validation, timeouts, parallel reads, structured errors | Decide authorization alone |
 | Worker | `worker/worker.py` | Consumer group, Postgres lease and heartbeat, executing runs, recovery | Hold a run while waiting for a human |
 | Rate limits / budgets | `worker/rate_limit.py`, `worker/budgets.py` | Shared Redis token buckets; per-run, per-user and per-tenant token and cost budgets | — |
-| Static UI | `app/static/index.html` | Login, chat, live SSE timeline, approval inbox. No build step. | Contain any business logic |
+| Static UI | `app/static/` (`index.html`, `app.js`, `app.css`, served by `app/web.py`) | Login, chat, live SSE timeline, approval inbox. No build step. | Contain any business logic |
 | Evals | `evals/` | Sandbox, cases, runner, failure classifier, reports | — |
 
 ---

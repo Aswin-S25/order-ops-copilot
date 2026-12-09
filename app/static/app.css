@@ -1,0 +1,61 @@
+:root {
+  --ink: #1f2328;
+  --muted: #59636e;
+  --line: #d1d9e0;
+  --accent: #0969da;
+  --bad: #cf222e;
+  --good: #1a7f37;
+  font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+  color: var(--ink);
+}
+
+body { margin: 0; }
+
+header {
+  display: flex;
+  align-items: center;
+  gap: 1rem;
+  padding: 0.75rem 1.5rem;
+  border-bottom: 1px solid var(--line);
+}
+
+header h1 { font-size: 1.1rem; margin: 0; flex: 1; }
+#who { color: var(--muted); }
+
+main {
+  display: grid;
+  grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
+  gap: 1.5rem;
+  padding: 1.5rem;
+  max-width: 72rem;
+}
+
+h2 { font-size: 1rem; margin-top: 0; }
+
+#login { grid-column: 1; max-width: 22rem; }
+form { display: grid; gap: 0.75rem; }
+label { display: grid; gap: 0.25rem; font-size: 0.9rem; }
+input, textarea { font: inherit; padding: 0.4rem 0.5rem; border: 1px solid var(--line); border-radius: 6px; }
+button { font: inherit; padding: 0.4rem 0.9rem; border-radius: 6px; border: 1px solid var(--accent); background: var(--accent); color: white; cursor: pointer; justify-self: start; }
+button:disabled { opacity: 0.5; cursor: wait; }
+#logout { background: none; color: var(--accent); }
+
+#messages { list-style: none; padding: 0; display: grid; gap: 0.75rem; }
+#messages li { white-space: pre-wrap; padding: 0.6rem 0.8rem; border-radius: 8px; max-width: 90%; }
+#messages .user { justify-self: end; background: #ddf4ff; }
+#messages .assistant { justify-self: start; background: #f6f8fa; border: 1px solid var(--line); }
+
+#timeline { grid-column: 2; grid-row: 1 / span 2; }
+#ttfe { color: var(--muted); font-size: 0.9rem; }
+#events { list-style: none; padding: 0; margin: 0; font-size: 0.9rem; }
+#events li { display: flex; gap: 0.75rem; padding: 0.3rem 0; border-bottom: 1px solid var(--line); }
+#events time { color: var(--muted); min-width: 3.5rem; font-variant-numeric: tabular-nums; }
+#events .run-completed { color: var(--good); font-weight: 600; }
+#events .run-failed { color: var(--bad); font-weight: 600; }
+
+#error { grid-column: 1; color: var(--bad); }
+
+@media (max-width: 48rem) {
+  main { grid-template-columns: 1fr; }
+  #timeline { grid-column: 1; grid-row: auto; }
+}

@@ -35,7 +35,7 @@
 | GET | `/memories` | owner | 6 | Users can see what the agent remembers |
 | DELETE | `/memories/{id}` | owner | 6 | |
 | POST | `/admin/policies` | support (`policies:manage`) | 3 | Body `{slug, title, effective_from, content}` (slug `^[a-z0-9][a-z0-9-]{2,62}$`, an aware datetime, content up to 50,000 characters; unknown fields are 422). `201 {document_id, slug, version, chunks, created: true}` for a new version; `200` with `created: false, chunks: 0` when a stored version of any age already has the same content, title and effective date (no embedding call; since Step 3.7). `503 UPSTREAM_UNAVAILABLE` when embeddings fail; nothing is written. Versions are never edited: a change is the next version |
-| GET | `/` | public | 4+ | The static demo page (no build step) |
+| GET | `/` | public | 4 | The demo page (ADR-0013), with `/app.js` and `/app.css`: no build step, no data until its user logs in. Strict `Content-Security-Policy` (own files only, nothing inline, forms never submit, no framing), `nosniff`, `Referrer-Policy: no-referrer`. Since Step 4.8 |
 
 ## SSE events
 

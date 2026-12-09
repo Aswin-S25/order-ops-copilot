@@ -1,6 +1,6 @@
 from fastapi import FastAPI
 
-from app import auth_api, conversations_api, health, orders_api, policies_api, runs_api
+from app import auth_api, conversations_api, health, orders_api, policies_api, runs_api, web
 from app.config import Settings, get_settings
 from app.errors import register_exception_handlers
 from app.lifespan import make_lifespan
@@ -29,4 +29,5 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(policies_api.router)
     app.include_router(conversations_api.router)
     app.include_router(runs_api.router)
+    app.include_router(web.router)
     return app
